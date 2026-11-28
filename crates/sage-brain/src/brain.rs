@@ -45,6 +45,9 @@ const TURN_QUEUE: usize = 16;
 /// Tarefas orquestradas ao mesmo tempo em segundo plano (as outras esperam a vez).
 /// Tarefas orquestradas rodando ao mesmo tempo; as demais esperam na fila ("Na fila").
 const MAX_BACKGROUND_TASKS: usize = 3;
+/// Falhas seguidas em chamadas JSON do lead que tiram um agente de CLI do papel.
+const LEAD_STRIKES: u32 = 2;
+const LEAD_REST: Duration = Duration::from_secs(3600);
 const DEFAULT_MAX_UNITS: usize = 12;
 const STOPPED_NOTE: &str = "Parei a execução, como você pediu.";
 
@@ -218,6 +221,10 @@ struct RunCtx {
     recall: String,
     /// The user's answer to "every provider is low, continue?", asked once per run.
     low_quota_ok: tokio::sync::Mutex<Option<bool>>,
+    /// Agentes de CLI que já devolveram uma resposta inútil ao lead nesta execução
+    /// (por exemplo, fizeram a tarefa em vez de devolver o JSON do plano): não são
+    /// chamados de novo nesta execução.
+    failed_lead: Mutex<Vec<String>>,
 }
 
 /// A lead call: chain, prompts, where to stream.
@@ -362,6 +369,8 @@ struct Inner {
     bg_slots: Arc<Semaphore>,
     /// `run_id` of the orchestration running in the foreground (background tasks off).
     fg_run: Mutex<Option<String>>,
+    /// Falhas seguidas de cada agente de CLI nas chamadas JSON do lead.
+    lead_strikes: Mutex<BTreeMap<String, (u32, Instant)>>,
     /// Imagens do pedido atual (vão na última mensagem do usuário).
     images: Mutex<Vec<Vec<u8>>>,
     modules: RwLock<Option<Arc<sage_core::ModuleRegistry>>>,
@@ -429,6 +438,7 @@ impl Brain {
                 recall: Mutex::new(String::new()),
                 background: AtomicBool::new(false),
                 fg_run: Mutex::new(None),
+                lead_strikes: Mutex::new(BTreeMap::new()),
                 bg_runs: Mutex::new(BTreeMap::new()),
                 bg_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_TASKS)),
                 images: Mutex::new(Vec::new()),
@@ -809,6 +819,49 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
 
     /// Tries each model of `chain` that is available and not blocked; moves on on
     /// transient errors. Returns the reply and the model that answered.
+    /// Um agente de CLI que falhou numa chamada do lead não é chamado de novo na mesma
+    /// execução; com 2 falhas seguidas em chamadas JSON (plano, escopo, playbook) ele
+    /// descansa 1 hora nesse papel. Evita o laço "tenta o agente, espera 3 min, falha".
+    fn strike_lead(&self, m: &ModelRef, json: bool, run: Option<&RunCtx>) {
+        if !is_cli_provider(&m.provider) {
+            return;
+        }
+        if let Some(r) = run {
+            let mut f = lock(&r.failed_lead);
+            if !f.contains(&m.label()) {
+                f.push(m.label());
+            }
+        }
+        if json {
+            let mut st = lock(&self.inner.lead_strikes);
+            let e = st.entry(m.label()).or_insert((0, Instant::now()));
+            e.0 += 1;
+            e.1 = Instant::now();
+            if e.0 == LEAD_STRIKES {
+                self.notice(&format!(
+                    "{} falhou {LEAD_STRIKES} vezes seguidas planejando; fica fora do lead por 1 hora.",
+                    m.label()
+                ));
+            }
+        }
+    }
+
+    fn lead_struck(&self, m: &ModelRef, json: bool, run: Option<&RunCtx>) -> bool {
+        if !is_cli_provider(&m.provider) {
+            return false;
+        }
+        if run.is_some_and(|r| lock(&r.failed_lead).contains(&m.label())) {
+            return true;
+        }
+        json && lock(&self.inner.lead_strikes)
+            .get(&m.label())
+            .is_some_and(|(n, at)| *n >= LEAD_STRIKES && at.elapsed() < LEAD_REST)
+    }
+
+    fn clear_strikes(&self, m: &ModelRef) {
+        lock(&self.inner.lead_strikes).remove(&m.label());
+    }
+
     async fn call_chain(
         &self,
         chain: &[ModelRef],
@@ -826,6 +879,7 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
         let usable: Vec<&ModelRef> = chain
             .iter()
             .filter(|m| available.contains(&m.provider))
+            .filter(|m| !self.lead_struck(m, req.json, run))
             .filter(|m| {
                 // Modelos de API descansam um a um; o bloqueio do provedor inteiro vale só para as CLIs.
                 if crate::quota::is_api_provider(&m.provider) {
@@ -875,6 +929,7 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
                         if let Some(run) = run {
                             lock(&run.env.budget).record(&out.usage);
                         }
+                        self.clear_strikes(m);
                         return Ok((
                             ChatResponse {
                                 text: out.text,
@@ -891,7 +946,13 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
                             self.note_switch(run, &m.provider, &next.provider);
                         }
                         let detail = if out.summary.trim().is_empty() { "agente CLI não retornou resposta".to_string() } else { out.summary };
-                        tracing::warn!("agente lead {} falhou: {detail}", m.label());
+                        let why = if req.json && matches!(out.status, WorkerStatus::Done | WorkerStatus::DoneWithConcerns) {
+                            "respondeu sem o JSON pedido"
+                        } else {
+                            "falhou"
+                        };
+                        tracing::warn!("agente lead {} {why}: {}", m.label(), clip(&detail, 200));
+                        self.strike_lead(m, req.json, run);
                         last_err = Some(if limited {
                             LlmError::RateLimited { provider: m.provider.clone(), detail, retry_after_secs: None }
                         } else {
@@ -900,6 +961,7 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
                     }
                     Err(e) => {
                         tracing::warn!("agente lead {} erro: {e}", m.label());
+                        self.strike_lead(m, req.json, run);
                         last_err = Some(LlmError::Provider { provider: m.provider.clone(), detail: e.to_string() });
                     }
                 }
@@ -1259,6 +1321,7 @@ Resultado da ferramenta:
             lead_chain: self.lead_chain(&pb, cfg),
             recall,
             low_quota_ok: tokio::sync::Mutex::new(None),
+            failed_lead: Mutex::new(Vec::new()),
         };
         let bus = &self.inner.bus;
 
@@ -1858,20 +1921,61 @@ Resultado da ferramenta:
 
     /// Tier -> models: phase rules, preferred provider, profile overrides, availability
     /// and quota (first healthy provider at the same tier). Returns the tier used.
+    /// Quem executa a unidade do próprio lead (playbook `direct`): o ranking do lead da
+    /// página "IAs", na ordem, sem modelos em descanso, provedores bloqueados ou agentes
+    /// que já falharam nesta execução. A via (CLI ou API) é a do primeiro utilizável;
+    /// `flip` (depois de uma falha de infraestrutura) troca de via quando dá. Os modelos
+    /// da Configuração (`config.json`) só entram quando o ranking não tem nenhum utilizável.
+    fn select_lead(&self, ctx: &RunCtx, tier: Tier, flip: bool) -> Result<(Selection, Tier), String> {
+        let hub = &self.inner.hub;
+        let available = hub.available();
+        let now = Utc::now();
+        let usable = |m: &ModelRef| -> bool {
+            if !available.contains(&m.provider) || ctx.pb.is_disabled(&m.provider) {
+                return false;
+            }
+            if is_cli_provider(&m.provider) {
+                !lock(&ctx.failed_lead).contains(&m.label())
+                    && self.inner.quota.read(|q| q.state(&m.provider, &ctx.policy, now)) != QuotaState::Blocked
+            } else {
+                !self.inner.quota.model_resting(m)
+            }
+        };
+        let build = |chain: &[ModelRef]| {
+            let mut cli: Vec<(ModelRef, Arc<dyn AgentCli>)> = Vec::new();
+            let mut api: Vec<(ModelRef, Arc<dyn Llm>)> = Vec::new();
+            let mut first_cli: Option<bool> = None;
+            for m in chain.iter().filter(|m| usable(m)) {
+                if is_cli_provider(&m.provider) {
+                    if let Some(a) = hub.agent(&m.provider).filter(|a| a.installed()) {
+                        first_cli.get_or_insert(true);
+                        cli.push((m.clone(), a));
+                    }
+                } else if let Some(l) = hub.llm(m) {
+                    first_cli.get_or_insert(false);
+                    api.push((m.clone(), l));
+                }
+            }
+            (cli, api, first_cli)
+        };
+        let (mut cli, mut api, mut first_cli) = build(&ctx.pb.lead);
+        if first_cli.is_none() {
+            (cli, api, first_cli) = build(&ctx.lead_chain);
+        }
+        let Some(mut use_cli) = first_cli else {
+            return Err("Nenhum modelo do lead está disponível (todos em descanso, sem cota ou desligados).".to_string());
+        };
+        if flip && (if use_cli { !api.is_empty() } else { !cli.is_empty() }) {
+            use_cli = !use_cli;
+        }
+        Ok((if use_cli { Selection::Cli(cli) } else { Selection::Api(api) }, tier))
+    }
+
     async fn select_models(&self, ctx: &RunCtx, unit: &UnitSpec, tier: Tier, flip: bool) -> Result<(Selection, Tier), String> {
         let hub = &self.inner.hub;
         let available = hub.available();
         if unit.phase == LEAD_PHASE {
-            let models: Vec<(ModelRef, Arc<dyn Llm>)> = ctx
-                .lead_chain
-                .iter()
-                .filter(|m| available.contains(&m.provider))
-                .filter_map(|m| hub.llm(m).map(|l| (m.clone(), l)))
-                .collect();
-            if models.is_empty() {
-                return Err("Nenhum modelo do lead está disponível.".to_string());
-            }
-            return Ok((Selection::Api(models), tier));
+            return self.select_lead(ctx, tier, flip);
         }
 
         let now = Utc::now();
@@ -1946,7 +2050,7 @@ Resultado da ferramenta:
         for t in &tiers {
             for p in order.iter().filter(|p| !is_cli_provider(p)) {
                 let Some(m) = ctx.pb.resolve(*t, p, profile).map(&adjust) else { continue };
-                if api.iter().any(|(x, _)| x.provider == m.provider && x.model == m.model) {
+                if api.iter().any(|(x, _)| x.provider == m.provider && x.model == m.model) || self.inner.quota.model_resting(&m) {
                     continue;
                 }
                 if let Some(llm) = hub.llm(&m) {

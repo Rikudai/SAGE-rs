@@ -214,7 +214,7 @@ fn ok_gate() -> GateFn {
 }
 
 fn playbooks() -> Playbooks {
-    Playbooks::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/playbooks.yaml")).expect("playbooks")
+    Playbooks::load_base(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/playbooks.yaml")).expect("playbooks")
 }
 
 struct Harness {

@@ -607,7 +607,7 @@ mod tests {
 
     fn real() -> Playbooks {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/playbooks.yaml");
-        Playbooks::load(&p).expect("config/playbooks.yaml parses")
+        Playbooks::load_base(&p).expect("config/playbooks.yaml parses")
     }
 
     #[test]
