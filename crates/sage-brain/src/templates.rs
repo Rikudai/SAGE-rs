@@ -140,10 +140,11 @@ pub fn plan_prompt(request: &str, playbook_id: &str, playbook: &Playbook, max_un
 \"read\" (ler ou pesquisar), \"write-text\" (escrever texto).\n\
 - Em fases que alteram coisas, cada unidade tem owned_paths disjuntos.\n\
 - Marque tags \"light\", \"deep\" ou \"risky\" quando couber; unidade risky nunca roda no tier cheap.\n\
+- Nomeie em português do Brasil, para o usuário entender no painel: \"id\" é verbo no infinitivo + objeto, curto, sem acentos nem espaços (ex.: \"ler-config-voz\", \"comparar-ssds\", \"corrigir-teste-audio\"); \"role\" é o papel em português (ex.: \"pesquisador\", \"programador\", \"revisor\", \"redator\", \"operador do PC\").\n\
 - Se o pedido for pequeno e claro, devolva \"waves\": [] e você mesmo resolve com ferramentas.\n\n\
 Responda só com JSON:\n\
 {{\"summary\": \"...\", \"cwd\": \"pasta do projeto ou null\", \"waves\": [{{\"phase\": \"<id da fase>\", \"units\": \
-[{{\"id\": \"curto-sem-espacos\", \"role\": \"...\", \"brief\": \"...\", \"kind\": \"read\", \"owned_paths\": [], \
+[{{\"id\": \"verbo-objeto\", \"role\": \"papel em português\", \"brief\": \"...\", \"kind\": \"read\", \"owned_paths\": [], \
 \"tier\": \"cheap\" | \"standard\" | \"strong\", \"tags\": []}}]}}], \"budget\": {{\"maxCalls\": 40}}}}"
     ));
     s

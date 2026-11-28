@@ -164,11 +164,11 @@ impl TaskCard {
             TaskState::Running => {
                 let running = self.running_workers();
                 if running > 0 {
-                    let names: Vec<&str> = self
+                    let names: Vec<String> = self
                         .workers
                         .iter()
                         .filter(|(_, w)| w.status.is_none())
-                        .map(|(id, w)| if w.role.is_empty() { id.as_str() } else { w.role.as_str() })
+                        .map(|(id, w)| worker_title(id, &w.role))
                         .take(2)
                         .collect();
                     let s = if running == 1 { "worker" } else { "workers" };
@@ -727,7 +727,7 @@ fn worker_row(ui: &mut egui::Ui, p: &Palette, run_id: &str, id: &str, w: &Worker
     };
     let model = short_model(&w.model);
     let secs = w.secs.unwrap_or_else(|| w.started.map_or(0, |s| s.elapsed().as_secs()));
-    let title = if w.role.is_empty() { id.to_string() } else { format!("{id} · {}", w.role) };
+    let title = worker_title(id, &w.role);
     let meta_txt = if wide { format!("{model} · {}", fmt_secs(secs)) } else { model.to_string() };
     theme::disclosure(ui, egui::Id::unique(("worker", run_id, id)), false, status, &title, &meta_txt, false, |ui| {
         ui.indent(("worker-body", run_id, id), |ui| {
@@ -863,6 +863,73 @@ fn live_box(ui: &mut egui::Ui, p: &Palette, text: &str, max: usize) {
         });
 }
 
+/// Nome legível de um worker: papel em pt-BR + o que ele faz, a partir do id da unidade.
+/// "ler-config-voz" + "scout" -> "Explorador · Ler config voz"; "lead-t2" -> "S.A.G.E. · tentativa 2".
+pub fn worker_title(id: &str, role: &str) -> String {
+    if id == "lead" {
+        return "S.A.G.E. · fazendo ele mesmo".into();
+    }
+    if let Some(n) = id.strip_prefix("lead-t") {
+        return format!("S.A.G.E. · tentativa {n}");
+    }
+    match id {
+        "sage" => return "S.A.G.E. · ação direta".into(),
+        "module-builder" => return "Construtor de módulos".into(),
+        _ => {}
+    }
+    let what = humanize(id);
+    let role = role_pt(role);
+    if role.is_empty() || role.eq_ignore_ascii_case(&what) { what } else { format!("{role} · {what}") }
+}
+
+/// Papéis dos playbooks (em inglês, vindos do formato alethe) em pt-BR.
+pub fn role_pt(role: &str) -> String {
+    let r = role.trim();
+    let pt = match r.to_lowercase().as_str() {
+        "" => "",
+        "lead" => "S.A.G.E.",
+        "planner" => "Planejador",
+        "advisor" => "Conselheiro",
+        "attempt" => "Tentativa",
+        "bug-hunter" => "Caçador de bugs",
+        "builder" => "Construtor",
+        "checker" => "Conferente",
+        "do it yourself" => "Faz sozinho",
+        "executor" => "Executor",
+        "extractor" => "Extrator",
+        "fixer" => "Corretor",
+        "integrator" => "Integrador",
+        "judge" => "Juiz",
+        "reviewer" => "Revisor",
+        "scout" => "Explorador",
+        "skeptic" => "Cético",
+        "triage" => "Triagem",
+        "validator" => "Validador",
+        "worker" => "Ajudante",
+        "implementer" => "Implementador",
+        "researcher" => "Pesquisador",
+        "reader" => "Leitor",
+        "writer" => "Redator",
+        "tester" => "Testador",
+        "coder" => "Programador",
+        _ => return capitalize(&r.replace(['-', '_'], " ")),
+    };
+    pt.to_string()
+}
+
+/// "ler-config_voz" -> "Ler config voz".
+fn humanize(id: &str) -> String {
+    capitalize(&id.replace(['-', '_'], " ").split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
 /// "claude:claude-opus-5-5@medium" -> "claude-opus-5-5".
 fn short_model(m: &str) -> &str {
     let m = m.split_once(':').map_or(m, |(_, x)| x);
@@ -968,6 +1035,15 @@ mod tests {
         assert!(!b.apply(&SageEvent::Stream { source: "chat".into(), text: "oi".into(), thought: false, run_id: String::new() }));
         assert_eq!(b.tasks[0].live, "um");
         assert_eq!(b.tasks[1].live, "dois");
+    }
+
+    #[test]
+    fn worker_names_are_readable_in_portuguese() {
+        assert_eq!(worker_title("ler-config-voz", "scout"), "Explorador · Ler config voz");
+        assert_eq!(worker_title("lead-t2", "lead"), "S.A.G.E. · tentativa 2");
+        assert_eq!(worker_title("revisar_diff", "reviewer"), "Revisor · Revisar diff");
+        assert_eq!(worker_title("pesquisar-ssd", "pesquisador"), "Pesquisador · Pesquisar ssd");
+        assert_eq!(worker_title("a", ""), "A");
     }
 
     #[test]
