@@ -287,11 +287,75 @@ pub struct SharedQuota {
     path: Option<PathBuf>,
     /// Modelos de API em descanso até a hora indicada (chave: `ModelRef::label`).
     models: Arc<Mutex<BTreeMap<String, DateTime<Utc>>>>,
+    /// Banco interno de modelos (status, capacidades, tempos de resposta).
+    db: Option<Arc<crate::models_db::ModelDb>>,
 }
 
 impl SharedQuota {
     pub fn new(ledger: QuotaLedger, path: Option<PathBuf>) -> Self {
-        Self { ledger: Arc::new(Mutex::new(ledger)), path, models: Arc::default() }
+        Self { ledger: Arc::new(Mutex::new(ledger)), path, models: Arc::default(), db: None }
+    }
+
+    /// Liga o banco de modelos: cada observação passa a ser gravada nele.
+    pub fn with_db(mut self, db: Arc<crate::models_db::ModelDb>) -> Self {
+        self.db = Some(db);
+        self
+    }
+
+    pub fn db(&self) -> Option<&Arc<crate::models_db::ModelDb>> {
+        self.db.as_ref()
+    }
+
+    /// Consulta do banco antes de usar o modelo (CLI ou API): fora da lista enquanto estiver
+    /// sem cota (30 min para CLI, 5 min para API desde o último teste) ou desligado.
+    pub fn model_available(&self, m: &ModelRef) -> bool {
+        self.db.as_ref().is_none_or(|db| db.is_available(m))
+    }
+
+    /// O modelo tem a capacidade (imagem, áudio, revisão de código, ferramentas)?
+    pub fn model_has(&self, m: &ModelRef, cap: &str) -> bool {
+        self.db.as_ref().is_none_or(|db| db.has_cap(m, cap))
+    }
+
+    /// Resposta boa de um modelo, com o tempo de resposta.
+    pub fn observe_ok(&self, m: &ModelRef, latency: std::time::Duration) {
+        if let Some(db) = &self.db {
+            db.mark_ok(m, latency);
+        }
+    }
+
+    /// Erro de uma chamada (API ou CLI): cota vai para o banco (fora da lista), o resto conta
+    /// como falha. Também alimenta o descanso por modelo e o livro de cotas. True em limite.
+    pub fn observe_failure(&self, m: &ModelRef, err: &LlmError, latency: Option<std::time::Duration>) -> bool {
+        let limited = if is_api_provider(&m.provider) {
+            self.observe_model_error(m, err)
+        } else {
+            self.observe_error(err).is_some() || matches!(err, LlmError::RateLimited { .. })
+        };
+        if let Some(db) = &self.db {
+            let too_large = matches!(err, LlmError::RateLimited { detail, .. } if detail.to_ascii_lowercase().contains("too large"));
+            if limited && !too_large {
+                db.mark_no_quota(m, &err.to_string());
+            } else {
+                db.mark_error(m, &err.to_string(), latency);
+            }
+        }
+        limited
+    }
+
+    /// Resultado de um agente de CLI: limite de uso tira o modelo da lista por 30 min.
+    pub fn observe_cli(&self, m: &ModelRef, out: &AgentOutcome, latency: std::time::Duration) -> bool {
+        let limited = self.observe_outcome(&m.provider, out);
+        if let Some(db) = &self.db {
+            if limited {
+                db.mark_no_quota(m, &out.summary);
+            } else if matches!(out.status, sage_core::llm::WorkerStatus::Done | sage_core::llm::WorkerStatus::DoneWithConcerns) {
+                db.mark_ok(m, latency);
+            } else {
+                db.mark_error(m, &out.summary, Some(latency));
+            }
+        }
+        limited
     }
 
     /// Limite de uma API de modelo: as cotas do Gemini, do Groq e do OpenRouter são por
@@ -315,12 +379,13 @@ impl SharedQuota {
         true
     }
 
-    /// O modelo está descansando depois de um limite de cota.
+    /// O modelo está descansando depois de um limite de cota (descanso em memória ou o
+    /// banco de modelos dizendo que ele está fora da lista).
     pub fn model_resting(&self, m: &ModelRef) -> bool {
         let now = Utc::now();
         let mut map = lock(&self.models);
         map.retain(|_, until| *until > now);
-        map.contains_key(&model_key(m))
+        map.contains_key(&model_key(m)) || !self.model_available(m)
     }
 
     /// Loads `path` (empty when missing) and saves back to it.

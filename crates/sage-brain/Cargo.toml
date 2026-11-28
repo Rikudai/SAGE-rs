@@ -13,6 +13,7 @@ serde_yaml.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+rusqlite.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 futures.workspace = true

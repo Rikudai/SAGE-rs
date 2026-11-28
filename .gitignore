@@ -23,3 +23,5 @@ data/resultado_atualizacao.json
 data/atualizacao_pendente.json
 /.venv-voz/
 data/voz/
+data/modelos.db
+data/modelos.db-*

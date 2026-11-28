@@ -65,6 +65,12 @@ pub struct PlanUnit {
     pub tags: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Capacidades exigidas: "imagem", "audio", "revisao-codigo", "ferramentas".
+    #[serde(default)]
+    pub needs: Vec<String>,
+    /// Provedor preferido para esta unidade (o lead escolhe pelo banco de modelos).
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -109,6 +115,8 @@ pub struct UnitSpec {
     /// Phase's effort override.
     pub effort: Option<String>,
     pub rules: Vec<Rule>,
+    /// Capacidades que o modelo precisa ter (banco de modelos).
+    pub needs: Vec<String>,
 }
 
 impl UnitSpec {
@@ -242,9 +250,10 @@ pub fn validate(plan: &Plan, playbook: &Playbook, max_units: usize) -> Result<Va
                 returns: phase.returns.clone(),
                 gate: phase.gate.clone(),
                 cwd: u.cwd.clone().or_else(|| plan.cwd.clone()).filter(|c| !c.trim().is_empty()),
-                provider: phase.provider.clone(),
+                provider: u.provider.clone().filter(|p| !p.trim().is_empty()).or_else(|| phase.provider.clone()),
                 effort: phase.effort.clone(),
                 rules: phase.rules.clone(),
+                needs: u.needs.iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect(),
             });
         }
         if !phase.read_only
@@ -276,7 +285,7 @@ mod tests {
 
     fn playbooks() -> Playbooks {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/playbooks.yaml");
-        Playbooks::load(&p).unwrap()
+        Playbooks::load_base(&p).unwrap()
     }
 
     fn unit(id: &str, paths: &[&str]) -> PlanUnit {
@@ -289,6 +298,8 @@ mod tests {
             tier: None,
             tags: vec![],
             cwd: None,
+            needs: vec![],
+            provider: None,
         }
     }
 

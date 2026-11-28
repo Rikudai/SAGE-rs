@@ -203,6 +203,25 @@ fn dedup(chain: Vec<ModelRef>) -> Vec<ModelRef> {
     out
 }
 
+/// Todos os modelos citados nos playbooks (lead, triagem, revisão e tiers), para o banco.
+fn configured_models(pb: &Playbooks) -> Vec<ModelRef> {
+    let mut out: Vec<ModelRef> = pb.lead.iter().chain(&pb.triage).chain(&pb.review).cloned().collect();
+    for (_, by_provider) in &pb.tiers {
+        for (provider, tm) in by_provider {
+            out.push(ModelRef { provider: provider.clone(), model: tm.model.clone(), effort: tm.effort.clone() });
+        }
+    }
+    for prof in pb.profiles.values() {
+        for (_, by_provider) in &prof.tiers {
+            for (provider, tm) in by_provider {
+                out.push(ModelRef { provider: provider.clone(), model: tm.model.clone(), effort: tm.effort.clone() });
+            }
+        }
+    }
+    out.retain(|m| !m.model.trim().is_empty());
+    out
+}
+
 fn new_run_id() -> String {
     let short: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
     format!("{}-{short}", Utc::now().format("%Y%m%d-%H%M%S"))
@@ -316,6 +335,7 @@ fn lead_unit(request: &str, playbook: &Playbook) -> UnitSpec {
         provider: None,
         effort: None,
         rules: Vec::new(),
+        needs: Vec::new(),
     }
 }
 
@@ -416,7 +436,15 @@ impl Brain {
         bus: EventBus,
         opts: BrainOptions,
     ) -> Self {
-        let quota = SharedQuota::load(opts.data_dir.join("quota.json"));
+        let mut quota = SharedQuota::load(opts.data_dir.join("quota.json"));
+        match crate::models_db::ModelDb::open(&opts.data_dir.join("modelos.db")) {
+            Ok(db) => {
+                let db = Arc::new(db);
+                db.ensure_all(configured_models(&opts.playbooks).iter());
+                quota = quota.with_db(db);
+            }
+            Err(e) => tracing::warn!("banco de modelos indisponível (seguindo sem ele): {e:#}"),
+        }
         let confirmer = Confirmer::new(bus.clone(), Duration::from_secs(opts.settings.confirm_timeout_secs));
         let runs_dir = opts.data_dir.join("runs");
         Self {
@@ -524,6 +552,9 @@ impl Brain {
             return Ok(());
         };
         let fresh = Playbooks::load(path)?;
+        if let Some(db) = self.inner.quota.db() {
+            db.ensure_all(configured_models(&fresh).iter());
+        }
         *self.inner.playbooks.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(fresh);
         Ok(())
     }
@@ -885,10 +916,18 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
                 if crate::quota::is_api_provider(&m.provider) {
                     !self.inner.quota.model_resting(m)
                 } else {
-                    self.inner.quota.read(|q| q.state(&m.provider, &policy, now)) != QuotaState::Blocked
+                    self.inner.quota.model_available(m)
+                        && self.inner.quota.read(|q| q.state(&m.provider, &policy, now)) != QuotaState::Blocked
                 }
             })
             .collect();
+        let usable: Vec<&ModelRef> = if req.messages.iter().any(|msg| !msg.images.is_empty()) {
+            let (see, blind): (Vec<&ModelRef>, Vec<&ModelRef>) =
+                usable.into_iter().partition(|m| self.inner.quota.model_has(m, crate::models_db::CAP_VISION));
+            if see.is_empty() { blind } else { see }
+        } else {
+            usable
+        };
         let mut last_err: Option<LlmError> = None;
         for (i, m) in usable.iter().enumerate() {
             if is_cli_provider(&m.provider) {
@@ -916,10 +955,17 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
                     resume_session: None,
                 };
                 let sink = stream.map(|s| worker::stream_sink(&self.inner.bus, run.map_or("", |r| r.env.run_id.as_str()), s));
+                let t0 = Instant::now();
                 let res = tokio::select! {
                     _ = cancel.cancelled() => return Err(LlmError::Other(anyhow::anyhow!("execução cancelada"))),
                     r = cli.run(task, sink) => r,
                 };
+                if let Ok(out) = &res {
+                    // Limite de uso: fora da lista por 30 min; resposta: tempo de resposta.
+                    self.inner.quota.observe_cli(m, out, t0.elapsed());
+                } else if let (Err(e), Some(db)) = (&res, self.inner.quota.db()) {
+                    db.mark_error(m, &e.to_string(), Some(t0.elapsed()));
+                }
                 match res {
                     Ok(out)
                         if matches!(out.status, WorkerStatus::Done | WorkerStatus::DoneWithConcerns)
@@ -941,7 +987,7 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
                         ));
                     }
                     Ok(out) => {
-                        let limited = self.inner.quota.observe_outcome(&m.provider, &out);
+                        let limited = matches!(out.failure, Some(sage_core::llm::FailureKind::RateLimited));
                         if limited && let Some(next) = usable.get(i + 1) && next.provider != m.provider {
                             self.note_switch(run, &m.provider, &next.provider);
                         }
@@ -974,6 +1020,7 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
             }
             let sink = stream.map(|s| worker::stream_sink(&self.inner.bus, run.map_or("", |r| r.env.run_id.as_str()), s));
             let call_timeout = Duration::from_secs(if run.is_some() { 60 } else { 20 });
+            let t0 = Instant::now();
             let res = tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Other(anyhow::anyhow!("execução cancelada"))),
                 r = tokio::time::timeout(call_timeout, llm.chat(this_req, sink)) => match r {
@@ -983,17 +1030,14 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
             };
             match res {
                 Ok(resp) => {
+                    self.inner.quota.observe_ok(m, t0.elapsed());
                     if let Some(run) = run {
                         lock(&run.env.budget).record(&resp.usage);
                     }
                     return Ok((resp, ModelRef::clone(m)));
                 }
                 Err(e) => {
-                    let limited = if crate::quota::is_api_provider(&m.provider) {
-                        self.inner.quota.observe_model_error(m, &e)
-                    } else {
-                        self.inner.quota.observe_error(&e).is_some()
-                    };
+                    let limited = self.inner.quota.observe_failure(m, &e, Some(t0.elapsed()));
                     if !e.is_transient() {
                         return Err(e);
                     }
@@ -1705,7 +1749,13 @@ Resultado da ferramenta:
         let call = Call {
             chain: &ctx.lead_chain,
             system: self.lead_system(ctx),
-            user: templates::plan_prompt(&ctx.request, &choice.playbook, playbook, max_units),
+            user: templates::plan_prompt(
+                &ctx.request,
+                &choice.playbook,
+                playbook,
+                max_units,
+                &self.inner.quota.db().map(|db| db.prompt_block()).unwrap_or_default(),
+            ),
             stream: Some("lead"),
             max_tokens: Some(4096),
         };
@@ -1936,6 +1986,7 @@ Resultado da ferramenta:
             }
             if is_cli_provider(&m.provider) {
                 !lock(&ctx.failed_lead).contains(&m.label())
+                    && self.inner.quota.model_available(m)
                     && self.inner.quota.read(|q| q.state(&m.provider, &ctx.policy, now)) != QuotaState::Blocked
             } else {
                 !self.inner.quota.model_resting(m)
@@ -2058,6 +2109,10 @@ Resultado da ferramenta:
                 }
             }
         }
+        let cli: Vec<(ModelRef, Arc<dyn AgentCli>)> =
+            cli.into_iter().filter(|(m, _)| self.inner.quota.model_available(m)).collect();
+        let cli = self.with_caps(cli, &unit.needs, &unit.id);
+        let api = self.with_caps(api, &unit.needs, &unit.id);
         let (cli, cli_low) = self.order_by_quota(ctx, cli);
         let (api, api_low) = self.order_by_quota(ctx, api);
         if cli.is_empty() && api.is_empty() {
@@ -2078,6 +2133,20 @@ Resultado da ferramenta:
         }
         let selection = if use_cli { Selection::Cli(cli) } else { Selection::Api(api) };
         Ok((selection, tier))
+    }
+
+    /// Mantém só os modelos com as capacidades exigidas pela unidade (banco de modelos).
+    /// Se nenhum tiver, segue com a lista inteira e avisa, em vez de travar a unidade.
+    fn with_caps<T>(&self, list: Vec<(ModelRef, T)>, needs: &[String], unit: &str) -> Vec<(ModelRef, T)> {
+        if needs.is_empty() || list.is_empty() {
+            return list;
+        }
+        let fits = |m: &ModelRef| needs.iter().all(|n| self.inner.quota.model_has(m, n));
+        if !list.iter().any(|(m, _)| fits(m)) {
+            tracing::info!("{unit}: nenhum modelo com {} no banco; usando a lista inteira", needs.join(", "));
+            return list;
+        }
+        list.into_iter().filter(|(m, _)| fits(m)).collect()
     }
 
     /// Chosen candidate first, then the healthy ones after it, then the critical ones
@@ -2153,7 +2222,11 @@ Resultado da ferramenta:
             other.into_iter().chain(same).cloned().collect()
         };
         chain.extend(ctx.lead_chain.iter().cloned());
-        let chain = dedup(chain);
+        let mut chain = dedup(chain);
+        if unit.kind == UnitKind::Code {
+            // Conferir código: quem o banco diz que revisa código vai na frente.
+            chain.sort_by_key(|m| !self.inner.quota.model_has(m, crate::models_db::CAP_CODE_REVIEW));
+        }
         let req = ChatRequest {
             system: gate::gate_system(),
             messages: vec![Message::user(gate::gate_user(criterion, &unit.brief, &run.outcome))],

@@ -110,7 +110,7 @@ Responda só com JSON: {{\"playbook\": \"<id>\", \"why\": \"<uma frase em portug
     )
 }
 
-pub fn plan_prompt(request: &str, playbook_id: &str, playbook: &Playbook, max_units: usize) -> String {
+pub fn plan_prompt(request: &str, playbook_id: &str, playbook: &Playbook, max_units: usize, models: &str) -> String {
     let mut s = format!(
         "{PLAN_MARKER}\nPEDIDO DO USUÁRIO:\n{}\n\nPLAYBOOK: {playbook_id} ({}): {}\n\nFASES QUE VIRAM ONDAS DE WORKERS (na ordem):\n",
         request.trim(),
@@ -132,6 +132,11 @@ pub fn plan_prompt(request: &str, playbook_id: &str, playbook: &Playbook, max_un
             follow.join(", ")
         ));
     }
+    if !models.trim().is_empty() {
+        s.push('\n');
+        s.push_str(models.trim_end());
+        s.push('\n');
+    }
     s.push_str(&format!(
         "\nREGRAS:\n\
 - Divida por unidade independente e não mais fino; no máximo {max_units} unidades no total e 8 por onda.\n\
@@ -140,12 +145,13 @@ pub fn plan_prompt(request: &str, playbook_id: &str, playbook: &Playbook, max_un
 \"read\" (ler ou pesquisar), \"write-text\" (escrever texto).\n\
 - Em fases que alteram coisas, cada unidade tem owned_paths disjuntos.\n\
 - Marque tags \"light\", \"deep\" ou \"risky\" quando couber; unidade risky nunca roda no tier cheap.\n\
+- \"needs\": capacidades que a unidade exige do modelo, entre \"imagem\", \"audio\", \"revisao-codigo\" e \"ferramentas\"; \"provider\" (opcional) é o provedor mais indicado segundo a lista de modelos instalados abaixo: só escolha um disponível, prefira o mais rápido que tenha as capacidades e acerte bem, e nunca um marcado SEM COTA.\n\
 - Nomeie em português do Brasil, para o usuário entender no painel: \"id\" é verbo no infinitivo + objeto, curto, sem acentos nem espaços (ex.: \"ler-config-voz\", \"comparar-ssds\", \"corrigir-teste-audio\"); \"role\" é o papel em português (ex.: \"pesquisador\", \"programador\", \"revisor\", \"redator\", \"operador do PC\").\n\
 - Se o pedido for pequeno e claro, devolva \"waves\": [] e você mesmo resolve com ferramentas.\n\n\
 Responda só com JSON:\n\
 {{\"summary\": \"...\", \"cwd\": \"pasta do projeto ou null\", \"waves\": [{{\"phase\": \"<id da fase>\", \"units\": \
 [{{\"id\": \"verbo-objeto\", \"role\": \"papel em português\", \"brief\": \"...\", \"kind\": \"read\", \"owned_paths\": [], \
-\"tier\": \"cheap\" | \"standard\" | \"strong\", \"tags\": []}}]}}], \"budget\": {{\"maxCalls\": 40}}}}"
+\"tier\": \"cheap\" | \"standard\" | \"strong\", \"tags\": [], \"needs\": [], \"provider\": null}}]}}], \"budget\": {{\"maxCalls\": 40}}}}"
     ));
     s
 }
@@ -187,10 +193,10 @@ mod tests {
     #[test]
     fn prompts_carry_their_markers_only() {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/playbooks.yaml");
-        let pb = Playbooks::load(&p).unwrap();
+        let pb = Playbooks::load_base(&p).unwrap();
         let pick = pick_prompt("faça x", &pb);
         assert!(pick.contains(PICK_MARKER) && !pick.contains(PLAN_MARKER));
-        let plan = plan_prompt("faça x", "complete", pb.playbook("complete").unwrap(), 6);
+        let plan = plan_prompt("faça x", "complete", pb.playbook("complete").unwrap(), 6, "");
         assert!(plan.contains(PLAN_MARKER) && plan.contains("`build`") && !plan.contains("`fix`"));
         assert!(plan.contains("no máximo 6 unidades"));
         let synth = synthesis_prompt("faça x", "complete", &[], &["a".to_string()], &["feliz".to_string()]);

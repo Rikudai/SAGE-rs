@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Models,
     Brain,
     Kinds,
     Tiers,
@@ -73,11 +74,12 @@ pub struct AiPage {
     error: Option<String>,
     flash: Option<(String, Instant)>,
     arm_reset: Option<Instant>,
+    models: crate::models_tab::ModelsTab,
 }
 
 impl Default for AiPage {
     fn default() -> Self {
-        Self { data: None, tab: Tab::Brain, error: None, flash: None, arm_reset: None }
+        Self { data: None, tab: Tab::Models, error: None, flash: None, arm_reset: None, models: Default::default() }
     }
 }
 
@@ -225,14 +227,16 @@ impl AiPage {
             ui,
             "ai-tab",
             &mut self.tab,
-            &[(Tab::Brain, "Cérebro"), (Tab::Kinds, "Por tarefa"), (Tab::Tiers, "Tiers"), (Tab::Providers, "Provedores e cota"), (Tab::Stats, "Desempenho")],
+            &[(Tab::Models, "Modelos"), (Tab::Brain, "Cérebro"), (Tab::Kinds, "Por tarefa"), (Tab::Tiers, "Tiers"), (Tab::Providers, "Provedores e cota"), (Tab::Stats, "Desempenho")],
         );
         ui.add_space(12.0);
         let tab = self.tab;
         let Some(d) = self.data.as_mut() else { return reload };
+        let models = &mut self.models;
         egui::ScrollArea::vertical().id_salt("ai-scroll").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             match tab {
+                Tab::Models => models.ui(ui, &p, &d.providers),
                 Tab::Brain => brain_tab(ui, &p, d),
                 Tab::Kinds => kinds_tab(ui, &p, d),
                 Tab::Tiers => tiers_tab(ui, &p, d),

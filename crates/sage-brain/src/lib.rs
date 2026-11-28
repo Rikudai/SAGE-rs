@@ -9,6 +9,7 @@ pub mod budget;
 pub mod confirm;
 pub mod gate;
 pub mod jsonx;
+pub mod models_db;
 pub mod plan;
 pub mod playbooks;
 pub mod prompts;
@@ -22,6 +23,7 @@ pub use brain::{Brain, BrainOptions, BrainSettings, TurnKind, TurnOutcome};
 pub use playbooks::Playbooks;
 pub use prompts::{CorePrompts, Prompts};
 pub use quota::{QuotaLedger, SharedQuota};
+pub use models_db::ModelDb;
 pub use report::RunReport;
 pub use routing::AiRouting;
 

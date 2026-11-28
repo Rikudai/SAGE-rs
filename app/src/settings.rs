@@ -499,9 +499,8 @@ impl SettingsPage {
         ui.end_row();
         field_label(ui, "Playbooks");
         if theme::button(ui, theme::Kind::Secondary, "Abrir playbooks.yaml").clicked() {
-            let _ = std::process::Command::new("cmd")
-                .args(["/c", "start", "", &paths::playbooks_file().to_string_lossy()])
-                .spawn();
+            // Abre no editor padrão sem piscar janela de console.
+            let _ = std::process::Command::new("explorer").arg(paths::playbooks_file()).spawn();
         }
         ui.end_row();
     }

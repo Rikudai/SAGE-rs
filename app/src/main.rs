@@ -1,8 +1,10 @@
 //! S.A.G.E. — app nativo: chat, configurações, bandeja, atalhos, voz e slime.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Sempre sem console: logs vão para logs/sage.log (também no build de depuração).
+#![windows_subsystem = "windows"]
 
 mod ai_page;
 mod hotkeys;
+mod models_tab;
 mod modules_page;
 mod runtime;
 mod settings;

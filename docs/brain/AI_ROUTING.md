@@ -52,3 +52,26 @@ Rankings públicos de modelos (nov/2026) divergem entre si
 ([BenchLM](https://benchlm.ai/coding), [LLM Stats](https://llm-stats.com/leaderboards/best-ai-for-tool-calling)),
 então o preset usa só modelos já configurados e o ranking fino vem do **desempenho observado**
 nas suas execuções.
+
+## Banco de modelos (`data/modelos.db`)
+
+Código: `crates/sage-brain/src/models_db.rs`, ligado ao `SharedQuota` (`quota.rs`) e visto na aba
+**IAs › Modelos** (`app/src/models_tab.rs`). SQLite interno, tabela `models` (uma linha por
+provedor + modelo) e `model_events` (histórico das últimas 5000 observações).
+
+- **Disponibilidade**: `status` (`disponivel`, `sem_cota`, `erro`, `desconhecido`), `status_note`,
+  `status_at` (última atualização) e `unavailable_until`. Erro de cota tira o modelo da lista por
+  **30 min (agentes de CLI)** ou **5 min (APIs)**, contados do último teste, mesmo que o leitor de
+  cota do provedor não informe nada. Erros que não são de cota só contam como falha.
+- **Consulta antes de usar**: lead, triagem, revisão e workers pulam modelos fora da lista ou
+  desligados (`SharedQuota::model_available` / `model_resting`).
+- **Capacidades**: `vision` (lê imagem), `audio` (ouve áudio), `code_review` (revisa código),
+  `tools` (usa ferramentas). Padrões pelo nome; o ajuste na aba vale na hora (`caps_manual`).
+  Pedido com imagem vai primeiro para quem lê imagem; conferência de código, para quem revisa
+  código; unidades do plano podem exigir `needs` (`imagem`, `audio`, `revisao-codigo`,
+  `ferramentas`) e sugerir `provider`.
+- **Tempos de resposta**: média, última, mínima e máxima por modelo, mais chamadas, sucessos,
+  falhas e limites de cota.
+- **Tempo real para o lead**: o prompt do plano recebe a lista de modelos instalados com status,
+  capacidades, velocidade e acerto.
+- **Dinâmico**: colunas novas entram por migração (`ALTER TABLE ADD COLUMN`) sem perder dados.

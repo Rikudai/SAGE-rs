@@ -430,6 +430,7 @@ pub async fn run_api_worker(env: &WorkerEnv, job: ApiJob) -> WorkerRun {
             json: true,
             thinking: mref.effort.clone(),
         };
+        let t0 = Instant::now();
         let call = tokio::time::timeout(deadline.saturating_duration_since(now), llm.chat(req, Some(sink.clone())));
         let res = tokio::select! {
             _ = env.cancel.cancelled() => return cancelled_run(&model, usage, tool_calls, started),
@@ -437,6 +438,7 @@ pub async fn run_api_worker(env: &WorkerEnv, job: ApiJob) -> WorkerRun {
         };
         let resp = match res {
             Err(_) => {
+                env.quota.observe_failure(mref, &LlmError::Timeout(env.max_secs), Some(t0.elapsed()));
                 let o = outcome(
                     WorkerStatus::Failed,
                     format!("Tempo esgotado ({} s).", env.max_secs),
@@ -448,11 +450,7 @@ pub async fn run_api_worker(env: &WorkerEnv, job: ApiJob) -> WorkerRun {
                 return ended(o, &model, tool_calls);
             }
             Ok(Err(e)) => {
-                let limited = if crate::quota::is_api_provider(&mref.provider) {
-                    env.quota.observe_model_error(mref, &e)
-                } else {
-                    env.quota.observe_error(&e).is_some()
-                };
+                let limited = env.quota.observe_failure(mref, &e, Some(t0.elapsed()));
                 if e.is_transient()
                     && let Some((next, _)) = job.models.get(idx + 1)
                 {
@@ -472,7 +470,10 @@ pub async fn run_api_worker(env: &WorkerEnv, job: ApiJob) -> WorkerRun {
                 );
                 return ended(o, &model, tool_calls);
             }
-            Ok(Ok(r)) => r,
+            Ok(Ok(r)) => {
+                env.quota.observe_ok(mref, t0.elapsed());
+                r
+            }
         };
         usage.add(&resp.usage);
         env.record_usage(&resp.usage);
@@ -563,6 +564,7 @@ pub async fn run_cli_worker(env: &WorkerEnv, job: CliJob) -> WorkerRun {
             timeout_secs: job.timeout_secs,
             resume_session: if i == 0 { job.resume_session.clone() } else { None },
         };
+        let t0 = Instant::now();
         let res = tokio::select! {
             _ = env.cancel.cancelled() => return cancelled_run(mref, Usage::default(), 0, started),
             r = agent.run(task, Some(sink.clone())) => r,
@@ -571,7 +573,7 @@ pub async fn run_cli_worker(env: &WorkerEnv, job: CliJob) -> WorkerRun {
         match res {
             Ok(mut out) => {
                 env.record_usage(&out.usage);
-                let limited = env.quota.observe_outcome(&mref.provider, &out);
+                let limited = env.quota.observe_cli(mref, &out, t0.elapsed());
                 if out.summary.trim().is_empty() {
                     let (_, summary) = parse_status_lines(&out.text);
                     out.summary = summary.unwrap_or_else(|| clip(&jsonx::first_sentence(&out.text), 200));
@@ -585,6 +587,9 @@ pub async fn run_cli_worker(env: &WorkerEnv, job: CliJob) -> WorkerRun {
                 return run;
             }
             Err(e) => {
+                if let Some(db) = env.quota.db() {
+                    db.mark_error(mref, &e.to_string(), Some(t0.elapsed()));
+                }
                 let o = outcome(
                     WorkerStatus::Failed,
                     format!("O agente {} falhou: {}", display_name(&mref.provider), clip(&e.to_string(), 200)),
@@ -671,6 +676,7 @@ mod tests {
             provider: None,
             effort: None,
             rules: vec![],
+            needs: vec![],
         };
         let b = build_brief(&unit, "- [scout] s1: achei", Some("faltou o teste"));
         for part in ["Implemente X.", "src/x.rs", "Changed files.", "achei", "faltou o teste"] {
