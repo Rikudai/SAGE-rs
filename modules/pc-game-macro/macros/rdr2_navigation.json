@@ -1,0 +1,98 @@
+{
+  "game": "rdr2",
+  "description": "Reusable Voyager macro presets for Red Dead Redemption 2 (DirectInput scan codes + SoM map grounding + 0-token cinematic GPS autopilot).",
+  "presets": {
+    "rdr2_open_map": {
+      "description": "Abre o mapa completo do Red Dead Redemption 2 segurando a tecla M e verifica mudança de tela via TokenGate.",
+      "verify_changed": true,
+      "verify_roi": "full",
+      "parameters": {},
+      "steps": [
+        { "action": "key_hold", "key": "m", "duration_ms": 750 },
+        { "action": "wait_ms", "ms": 650 }
+      ]
+    },
+    "rdr2_mark_waypoint": {
+      "description": "Clica na célula Set-of-Mark alvo no mapa do RDR2 (ex. 'E3' para Valentine) e pressiona Enter para marcar o waypoint vermelho de GPS.",
+      "verify_changed": true,
+      "verify_roi": "map",
+      "grid_roi": "map",
+      "parameters": {
+        "target_cell": {
+          "type": "string",
+          "description": "Célula da grade Set-of-Mark sobre o destino (ex. 'E3' ou 'E3:tl')."
+        }
+      },
+      "steps": [
+        { "action": "click_grid", "cell": "{{target_cell}}", "roi": "map", "button": "left", "clicks": 1 },
+        { "action": "wait_ms", "ms": 220 },
+        { "action": "key_tap", "key": "enter", "hold_ms": 75 },
+        { "action": "wait_ms", "ms": 300 }
+      ]
+    },
+    "rdr2_close_map": {
+      "description": "Fecha o mapa do Red Dead Redemption 2 retornando ao gameplay e verifica mudança de tela.",
+      "verify_changed": true,
+      "verify_roi": "full",
+      "parameters": {},
+      "steps": [
+        { "action": "key_tap", "key": "esc", "hold_ms": 80 },
+        { "action": "wait_ms", "ms": 550 }
+      ]
+    },
+    "rdr2_cinematic_ride": {
+      "description": "Acelera o cavalo na estrada (W + Shift) e segura V para engatar a câmera cinematográfica em piloto automático seguindo a trilha vermelha de GPS (0 tokens).",
+      "verify_changed": true,
+      "verify_roi": "full",
+      "parameters": {},
+      "steps": [
+        { "action": "key_down", "key": "w" },
+        { "action": "wait_ms", "ms": 350 },
+        { "action": "key_tap", "key": "shift", "hold_ms": 70 },
+        { "action": "wait_ms", "ms": 350 },
+        { "action": "key_tap", "key": "shift", "hold_ms": 70 },
+        { "action": "wait_ms", "ms": 350 },
+        { "action": "key_hold", "key": "v", "duration_ms": 1650 },
+        { "action": "key_up", "key": "w" },
+        { "action": "wait_ms", "ms": 300 }
+      ]
+    },
+    "rdr2_set_waypoint_and_ride": {
+      "description": "Macro composto: marca o waypoint na célula Set-of-Mark do mapa aberto, fecha o mapa e engata o piloto automático cinematográfico.",
+      "verify_changed": true,
+      "verify_roi": "full",
+      "grid_roi": "map",
+      "parameters": {
+        "target_cell": {
+          "type": "string",
+          "description": "Célula da grade Set-of-Mark no mapa (ex. 'E3')."
+        }
+      },
+      "steps": [
+        { "action": "click_grid", "cell": "{{target_cell}}", "roi": "map", "button": "left", "clicks": 1 },
+        { "action": "wait_ms", "ms": 220 },
+        { "action": "key_tap", "key": "enter", "hold_ms": 75 },
+        { "action": "wait_ms", "ms": 300 },
+        { "action": "key_tap", "key": "esc", "hold_ms": 80 },
+        { "action": "wait_ms", "ms": 700 },
+        { "action": "key_down", "key": "w" },
+        { "action": "wait_ms", "ms": 350 },
+        { "action": "key_tap", "key": "shift", "hold_ms": 70 },
+        { "action": "wait_ms", "ms": 350 },
+        { "action": "key_tap", "key": "shift", "hold_ms": 70 },
+        { "action": "wait_ms", "ms": 350 },
+        { "action": "key_hold", "key": "v", "duration_ms": 1650 },
+        { "action": "key_up", "key": "w" }
+      ]
+    },
+    "rdr2_whistle_horse": {
+      "description": "Assobia para chamar o cavalo no Red Dead Redemption 2 (tecla H).",
+      "verify_changed": false,
+      "parameters": {},
+      "steps": [
+        { "action": "key_tap", "key": "h", "hold_ms": 80 },
+        { "action": "wait_ms", "ms": 1200 }
+      ]
+    }
+  }
+}

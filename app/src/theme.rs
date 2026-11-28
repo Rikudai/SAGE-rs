@@ -336,11 +336,12 @@ fn kind_colors(p: &Palette, kind: Kind) -> KindColors {
     }
 }
 
-/// Estado tátil animado de um widget: hover (sobe 1 px, clareia), pressão (afunda e
-/// encolhe), foco por teclado (anel de destaque).
+/// Estado tátil animado de um widget: hover (sobe 1.5 px, clareia), pressão (afunda e
+/// encolhe), pulso ao clicar (anel que decai em 0.24s) e foco por teclado (anel de destaque).
 pub struct Tactile {
     pub hover: f32,
     pub press: f32,
+    pub pulse: f32,
     /// Retângulo já deslocado/encolhido para desenhar.
     pub rect: Rect,
 }
@@ -348,8 +349,28 @@ pub struct Tactile {
 pub fn tactile(ui: &egui::Ui, resp: &egui::Response, enabled: bool) -> Tactile {
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() && enabled, 0.12);
     let press = ui.ctx().animate_bool_with_time(resp.id.with("p"), resp.is_pointer_button_down_on() && enabled, 0.05);
-    let rect = resp.rect.shrink(press * 1.0).translate(egui::vec2(0.0, press * 1.0 - hover * (1.0 - press) * 1.0));
-    Tactile { hover, press, rect }
+
+    let click_id = resp.id.with("click_pulse");
+    let now = ui.input(|i| i.time);
+    if resp.clicked() && enabled {
+        ui.ctx().memory_mut(|m| m.data.insert_temp(click_id, now));
+    }
+    let last_click: Option<f64> = ui.ctx().memory(|m| m.data.get_temp(click_id));
+    let pulse = if let Some(t) = last_click {
+        let dt = (now - t) as f32;
+        if (0.0..0.24).contains(&dt) {
+            ui.ctx().request_repaint();
+            (1.0 - dt / 0.24).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let dy = press * 1.5 - hover * (1.0 - press) * 1.5;
+    let rect = resp.rect.shrink(press * 1.5).translate(egui::vec2(0.0, dy));
+    Tactile { hover, press, pulse, rect }
 }
 
 /// Anel de foco por teclado em volta de `rect`.
@@ -414,7 +435,7 @@ fn paint_surface(ui: &egui::Ui, p: &Palette, c: &KindColors, t: &Tactile, radius
         // Sombra que cresce no hover e some ao pressionar (sensação de "apertar").
         let lift = t.hover * (1.0 - t.press);
         let s = Shadow {
-            offset: [0, (1.0 + 2.0 * lift) as i8],
+            offset: [0, (1.0 + 2.5 * lift) as i8],
             blur: (4.0 + 8.0 * lift) as u8,
             spread: 0,
             color: p.shadow.gamma_multiply(0.55 + 0.45 * lift),
@@ -425,6 +446,11 @@ fn paint_surface(ui: &egui::Ui, p: &Palette, c: &KindColors, t: &Tactile, radius
     if let Some((s0, s1)) = c.stroke {
         let col = if enabled { mix(s0, s1, t.hover) } else { s0 };
         ui.painter().rect_stroke(t.rect, radius, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+    }
+    // Pulso tátil de clique iluminando a borda/anel sutilmente
+    if t.pulse > 0.0 && enabled {
+        let glow_col = mix(p.accent, Color32::WHITE, 0.35).gamma_multiply(t.pulse * 0.65);
+        ui.painter().rect_stroke(t.rect.expand(1.2 * t.pulse), radius, Stroke::new(1.5, glow_col), egui::StrokeKind::Outside);
     }
     if c.shadow && enabled && fill.a() == 255 {
         // Brilho fino no topo: dá volume ao botão.
@@ -442,6 +468,12 @@ pub enum Icon {
     Refresh,
     PanelRight,
     Plus,
+    Copy,
+    Check,
+    Reply,
+    Close,
+    Image,
+    Puzzle,
 }
 
 pub fn paint_icon(painter: &egui::Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
@@ -493,7 +525,111 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, c: Pos2, s: f32, color: C
             painter.line_segment([c + egui::vec2(-s * 0.3, 0.0), c + egui::vec2(s * 0.3, 0.0)], st);
             painter.line_segment([c + egui::vec2(0.0, -s * 0.3), c + egui::vec2(0.0, s * 0.3)], st);
         }
+        Icon::Copy => {
+            let bw = s * 0.44;
+            let bh = s * 0.52;
+            let b_rect = Rect::from_min_size(c + egui::vec2(-s * 0.30, -s * 0.32), egui::vec2(bw, bh));
+            painter.rect_stroke(b_rect, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+            let f_rect = Rect::from_min_size(c + egui::vec2(-s * 0.12, -s * 0.14), egui::vec2(bw, bh));
+            painter.rect_filled(f_rect, CornerRadius::same(2), color.gamma_multiply(0.2));
+            painter.rect_stroke(f_rect, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+        }
+        Icon::Check => {
+            let p1 = c + egui::vec2(-s * 0.30, s * 0.02);
+            let p2 = c + egui::vec2(-s * 0.08, s * 0.26);
+            let p3 = c + egui::vec2(s * 0.32, -s * 0.24);
+            let st_chk = Stroke::new((s * 0.14).max(1.8), color);
+            painter.line(vec![p1, p2, p3], st_chk);
+        }
+        Icon::Reply => {
+            let tip = c + egui::vec2(-s * 0.28, -s * 0.12);
+            let top = c + egui::vec2(-s * 0.06, -s * 0.32);
+            let bot = c + egui::vec2(-s * 0.06, 0.08);
+            painter.line(vec![top, tip, bot], st);
+            let pts = vec![
+                tip,
+                c + egui::vec2(0.0, -s * 0.08),
+                c + egui::vec2(s * 0.20, 0.02),
+                c + egui::vec2(s * 0.24, s * 0.30),
+            ];
+            painter.line(pts, st);
+        }
+        Icon::Close => {
+            let r = s * 0.24;
+            let st_x = Stroke::new((s * 0.13).max(1.6), color);
+            painter.line_segment([c + egui::vec2(-r, -r), c + egui::vec2(r, r)], st_x);
+            painter.line_segment([c + egui::vec2(r, -r), c + egui::vec2(-r, r)], st_x);
+        }
+        Icon::Image => {
+            let frame = Rect::from_center_size(c, egui::vec2(s * 0.76, s * 0.60));
+            painter.rect_stroke(frame, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+            painter.circle_filled(c + egui::vec2(-s * 0.16, -s * 0.10), (s * 0.08).max(1.5), color);
+            let m1 = Pos2::new(frame.left() + s * 0.08, frame.bottom() - s * 0.06);
+            let m2 = Pos2::new(c.x - s * 0.04, c.y + s * 0.02);
+            let m3 = Pos2::new(c.x + s * 0.08, c.y + s * 0.12);
+            let m4 = Pos2::new(c.x + s * 0.18, c.y - s * 0.04);
+            let m5 = Pos2::new(frame.right() - s * 0.08, frame.bottom() - s * 0.06);
+            painter.line(vec![m1, m2, m3, m4, m5], st);
+        }
+        Icon::Puzzle => {
+            let r = Rect::from_center_size(c, egui::vec2(s * 0.68, s * 0.68));
+            painter.rect_stroke(r, CornerRadius::same(3), st, egui::StrokeKind::Middle);
+            let tab = Rect::from_center_size(Pos2::new(c.x, r.top()), egui::vec2(s * 0.24, s * 0.14));
+            painter.rect_filled(tab, CornerRadius::same(2), color);
+            painter.line_segment([Pos2::new(c.x, r.top()), Pos2::new(c.x, r.bottom())], st);
+            painter.line_segment([Pos2::new(r.left(), c.y), Pos2::new(r.right(), c.y)], st);
+        }
     }
+}
+
+/// Botão compacto 26x26 arredondado para a borda das mensagens, com fundo `p.raised`,
+/// borda `p.border` -> `p.accent`/`p.ok` no hover/ativo, sombra suave e feedback tátil completo.
+pub fn mini_icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, active_ok: bool) -> egui::Response {
+    let p = palette(ui);
+    let enabled = ui.is_enabled();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::NotAllowed });
+    if ui.is_rect_visible(rect) {
+        let t = tactile(ui, &resp, enabled);
+        let r = CornerRadius::same(7);
+
+        // Fundo p.raised com leve clareamento no hover
+        let fill = mix(p.raised, p.surface_hi, t.hover);
+        ui.painter().rect_filled(t.rect, r, fill);
+
+        // Sombra suave que diminui na pressão
+        let shadow_color = p.shadow.gamma_multiply(0.35 * (1.0 - t.press * 0.5));
+        ui.painter().add(Shadow { offset: [0, 1], blur: 4, spread: 0, color: shadow_color }.as_shape(t.rect, r));
+
+        // Borda: p.border -> p.accent / p.ok no hover/ativo
+        let border_target = if active_ok { p.ok } else { p.accent };
+        let border_color = if active_ok {
+            p.ok
+        } else {
+            mix(p.border, border_target, t.hover)
+        };
+        ui.painter().rect_stroke(t.rect, r, Stroke::new(1.0, border_color), egui::StrokeKind::Inside);
+
+        // Pulso de clique: ilumina a borda com anel suave
+        if t.pulse > 0.0 && enabled {
+            let glow = border_target.gamma_multiply(t.pulse * 0.7);
+            ui.painter().rect_stroke(t.rect.expand(1.5 * t.pulse), r, Stroke::new(1.5, glow), egui::StrokeKind::Outside);
+        }
+
+        focus_ring(ui, &resp, t.rect, r);
+
+        // Ícone
+        let icon_col = if active_ok {
+            p.ok
+        } else if enabled {
+            mix(p.muted, p.text, t.hover)
+        } else {
+            p.subtle
+        };
+        paint_icon(ui.painter(), icon, t.rect.center(), 14.0, icon_col);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    resp.on_hover_text(label)
 }
 
 /// Botão redondo só com ícone; `label` vira o nome acessível e a dica.
@@ -577,8 +713,31 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T
         let selected = i == sel;
         let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() && !selected, 0.12);
         let press = ui.ctx().animate_bool_with_time(resp.id.with("p"), resp.is_pointer_button_down_on(), 0.05);
+
+        let click_id = resp.id.with("click_pulse");
+        let now = ui.input(|inp| inp.time);
+        if resp.clicked() {
+            ui.ctx().memory_mut(|m| m.data.insert_temp(click_id, now));
+        }
+        let last_click: Option<f64> = ui.ctx().memory(|m| m.data.get_temp(click_id));
+        let pulse = if let Some(clk) = last_click {
+            let dt = (now - clk) as f32;
+            if (0.0..0.24).contains(&dt) {
+                ui.ctx().request_repaint();
+                (1.0 - dt / 0.24).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
         if hover > 0.0 && !selected {
             painter.rect_filled(r.shrink(1.0), CornerRadius::same(255), mix(Color32::TRANSPARENT, p.surface_hi, hover));
+            painter.rect_stroke(r.shrink(1.0), CornerRadius::same(255), Stroke::new(1.0, mix(Color32::TRANSPARENT, p.border, hover)), egui::StrokeKind::Inside);
+        }
+        if pulse > 0.0 {
+            painter.rect_stroke(r.expand(1.0 * pulse), CornerRadius::same(255), Stroke::new(1.5, p.accent.gamma_multiply(pulse * 0.6)), egui::StrokeKind::Outside);
         }
         let color = if selected { p.text } else { mix(p.muted, p.text, hover) };
         let f = if selected { bold.clone() } else { font.clone() };
@@ -612,11 +771,35 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.16);
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
     let press = ui.ctx().animate_bool_with_time(resp.id.with("p"), resp.is_pointer_button_down_on(), 0.05);
+
+    let click_id = resp.id.with("click_pulse");
+    let now = ui.input(|inp| inp.time);
+    if resp.clicked() {
+        ui.ctx().memory_mut(|m| m.data.insert_temp(click_id, now));
+    }
+    let last_click: Option<f64> = ui.ctx().memory(|m| m.data.get_temp(click_id));
+    let pulse = if let Some(clk) = last_click {
+        let dt = (now - clk) as f32;
+        if (0.0..0.24).contains(&dt) {
+            ui.ctx().request_repaint();
+            (1.0 - dt / 0.24).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
     let track = Rect::from_min_size(egui::pos2(rect.min.x, rect.center().y - w.y / 2.0), w);
     let off = mix(p.surface_hi, p.border, hover * 0.8);
     let on_c = mix(p.accent, p.accent_hover, hover);
     ui.painter().rect_filled(track, CornerRadius::same(255), mix(off, on_c, t));
-    ui.painter().rect_stroke(track, CornerRadius::same(255), Stroke::new(1.0, mix(p.border_strong, on_c, t)), egui::StrokeKind::Inside);
+    let track_border = mix(mix(p.border_strong, p.accent, hover * 0.5), on_c, t);
+    ui.painter().rect_stroke(track, CornerRadius::same(255), Stroke::new(1.0 + 0.3 * hover, track_border), egui::StrokeKind::Inside);
+    if pulse > 0.0 {
+        let glow = mix(p.accent, Color32::WHITE, 0.3).gamma_multiply(pulse * 0.6);
+        ui.painter().rect_stroke(track.expand(1.5 * pulse), CornerRadius::same(255), Stroke::new(1.5, glow), egui::StrokeKind::Outside);
+    }
     // O botão estica um pouco ao pressionar (como no iOS/Win11).
     let knob_r = 8.0;
     let stretch = press * 4.0;
@@ -724,7 +907,11 @@ pub fn disclosure(
         let fill = mix(fill, p.border, t.press * 0.6);
         ui.painter().rect_filled(t.rect, r, fill);
         if t.hover > 0.01 {
-            ui.painter().rect_stroke(t.rect, r, Stroke::new(1.0, p.border.gamma_multiply(t.hover)), egui::StrokeKind::Inside);
+            let stroke_col = mix(p.border, p.border_strong, t.hover);
+            ui.painter().rect_stroke(t.rect, r, Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+        }
+        if t.pulse > 0.0 {
+            ui.painter().rect_stroke(t.rect.expand(1.0 * t.pulse), r, Stroke::new(1.2, p.accent.gamma_multiply(t.pulse * 0.5)), egui::StrokeKind::Outside);
         }
         focus_ring(ui, &resp, t.rect, r);
         let cy = t.rect.center().y;

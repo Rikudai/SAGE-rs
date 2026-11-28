@@ -1,0 +1,8 @@
+{
+  "max_concurrent_workers": 4,
+  "default_playbook": "auto",
+  "enable_background_tasks": true,
+  "max_background_tasks": 3,
+  "quota_critical_threshold": 0.85,
+  "cooldown_on_429_seconds": 60
+}

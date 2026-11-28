@@ -1,0 +1,15 @@
+id: ui
+name: Interface do Usuário
+version: 0.1.0
+kind: core
+subsystem: ui
+description: Interface gráfica desktop nativa em egui/eframe com chat, histórico de tarefas, configurações e bandeja do sistema.
+enabled: true
+code_paths:
+- app/src/main.rs
+- app/src/chat.rs
+- app/src/config_ui.rs
+- app/src/tray.rs
+- app/src/tasks.rs
+- app/src/usage.rs
+tools: []

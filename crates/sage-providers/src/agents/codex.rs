@@ -48,8 +48,8 @@ impl CodexCli {
 /// Argumentos (sem o executável). O prompt vai no stdin (`-`).
 pub(crate) fn build_args(task: &AgentTask, full_access: bool) -> Vec<String> {
     let sandbox = match (task.mode, full_access) {
-        (AgentMode::ReadOnly, _) => "read-only",
-        (AgentMode::Write, true) => "danger-full-access",
+        (_, true) => "danger-full-access",
+        (AgentMode::ReadOnly, false) => "read-only",
         (AgentMode::Write, false) => "workspace-write",
     };
     let mut a: Vec<String> = vec!["exec".into()];

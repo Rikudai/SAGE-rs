@@ -139,7 +139,7 @@ cargo, edition 2024, egui/eframe) numa CÓPIA de trabalho isolada (git worktree)
 está rodando em {root}.\n\n\
 PEDIDO DO USUÁRIO:\n{request}\n\n\
 REGRAS:\n\
-- Trabalhe só nesta pasta (a cópia). Leia docs/ARCHITECTURE.md antes de mudar a arquitetura.\n\
+- Trabalhe só nesta pasta (a cópia). SEMPRE leia `docs/INDEX.md` primeiro para saber exatamente qual documentação temática ler, e consulte `docs/FUNCTION_INDEX.md` para localizar os arquivos e funções exatas antes de editar (e `docs/ARCHITECTURE.md` se mudar a arquitetura).\n\
 - Build: `cargo build -p sage`; testes: `cargo test --workspace`. No Windows o toolchain é gnu: \
 coloque C:\\mingw64\\bin no PATH antes do cargo. Deixe tudo compilando e os testes passando; \
 escreva testes para o que for testável.\n\
@@ -194,16 +194,22 @@ impl SelfEdit {
         let order: Vec<&str> = match (prefer, &resume) {
             (_, Some((p, _))) => vec![p.as_str()],
             ("codex" | "claude" | "agy", _) => vec![prefer],
-            _ => vec!["codex", "claude", "agy"],
+            _ => vec!["agy", "codex", "claude"],
         };
-        let mut last = String::from("nenhum agente de código (Codex, Claude, Antigravity) está instalado");
+        let mut last = String::from("nenhum agente de código (Antigravity, Codex, Claude) está instalado");
         for p in order {
             let Some(cli) = self.hub.agent(p).filter(|c| c.installed()) else { continue };
+            let (pinned_model, pinned_effort) = match p {
+                "agy" => ("gemini-4-neon-medium".to_string(), Some("medium".into())),
+                "claude" => ("claude-opus-5-5".to_string(), Some("medium".into())),
+                "codex" => ("gpt-6-luna".to_string(), Some("high".into())),
+                _ => (String::new(), None),
+            };
             let task = AgentTask {
                 id: format!("{run}-codigo"),
                 prompt: prompt.clone(),
-                model: String::new(),
-                effort: None,
+                model: pinned_model,
+                effort: pinned_effort,
                 mode: AgentMode::Write,
                 cwd: dir.to_path_buf(),
                 timeout_secs: AGENT_TIMEOUT_SECS,
@@ -215,12 +221,18 @@ impl SelfEdit {
                 Ok(out) if matches!(out.status, WorkerStatus::Done | WorkerStatus::DoneWithConcerns) => {
                     return Ok((p.to_string(), out.summary, out.session_id, out.usage));
                 }
-                Ok(out) if out.failure == Some(FailureKind::RateLimited) => {
-                    last = format!("{p} sem cota: {}", out.summary);
-                    self.stream("codigo", &format!("\n[{p} sem cota; tentando o próximo agente]\n"));
+                Ok(out) if matches!(out.failure, Some(FailureKind::RateLimited | FailureKind::AuthRequired)) => {
+                    last = format!("{p} indisponível/sem cota: {}", out.summary);
+                    self.stream("codigo", &format!("\n[{p} indisponível; tentando o próximo agente]\n"));
                 }
-                Ok(out) => return Err(format!("{p}: {}", out.summary)),
-                Err(e) => last = format!("{p}: {e}"),
+                Ok(out) => {
+                    last = format!("{p}: {}", out.summary);
+                    self.stream("codigo", &format!("\n[{p} falhou; tentando o próximo agente]\n"));
+                }
+                Err(e) => {
+                    last = format!("{p}: {e}");
+                    self.stream("codigo", &format!("\n[{p} erro: {e}; tentando o próximo agente]\n"));
+                }
             }
         }
         Err(last)

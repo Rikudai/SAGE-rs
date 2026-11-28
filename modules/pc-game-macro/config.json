@@ -1,0 +1,54 @@
+{
+  "capture_max_width": 1024,
+  "default_grid_cols": 8,
+  "default_grid_rows": 6,
+  "tokengate_diff_threshold": 0.015,
+  "kill_switch_keys": ["pause", "f12"],
+  "captures_dir": "captures",
+  "max_retained_captures": 20,
+  "default_key_hold_ms": 55,
+  "default_step_delay_ms": 40,
+  "rois": {
+    "full": [0.0, 0.0, 1.0, 1.0],
+    "minimap": [0.015, 0.72, 0.19, 0.25],
+    "map": [0.05, 0.08, 0.90, 0.84],
+    "center": [0.25, 0.25, 0.50, 0.50],
+    "top_hud": [0.0, 0.0, 1.0, 0.18],
+    "hud": [0.0, 0.78, 1.0, 0.22]
+  },
+  "color_profiles": {
+    "rdr2_red_gps": {
+      "description": "Red Dead Redemption 2 crimson GPS trail on bottom-left minimap",
+      "r_min": 165,
+      "r_max": 255,
+      "g_min": 0,
+      "g_max": 78,
+      "b_min": 0,
+      "b_max": 78,
+      "r_minus_g_min": 90,
+      "min_pixels": 12
+    },
+    "yellow_objective": {
+      "description": "Yellow/gold mission waypoint or objective beacon",
+      "r_min": 195,
+      "r_max": 255,
+      "g_min": 165,
+      "g_max": 255,
+      "b_min": 0,
+      "b_max": 90,
+      "r_minus_g_min": -60,
+      "min_pixels": 10
+    },
+    "blue_marker": {
+      "description": "Cyan/blue player or custom waypoint marker",
+      "r_min": 0,
+      "r_max": 100,
+      "g_min": 140,
+      "g_max": 255,
+      "b_min": 185,
+      "b_max": 255,
+      "r_minus_g_min": -255,
+      "min_pixels": 10
+    }
+  }
+}

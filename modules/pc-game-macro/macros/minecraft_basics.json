@@ -1,0 +1,70 @@
+{
+  "game": "minecraft",
+  "description": "Reusable Voyager macro presets for Minecraft (smooth 3D relative mouse panning, traversal, inventory, and mining).",
+  "presets": {
+    "minecraft_look_around": {
+      "description": "Faz uma varredura suave de câmera 3D para a direita, esquerda e volta ao centro usando deltas relativos de mouse.",
+      "verify_changed": true,
+      "verify_roi": "center",
+      "parameters": {
+        "sweep_px": {
+          "type": "integer",
+          "default": 360,
+          "description": "Amplitude horizontal em pixels relativos por lado."
+        }
+      },
+      "steps": [
+        { "action": "mouse_move_rel", "dx": "{{sweep_px}}", "dy": 0, "steps": 16, "duration_ms": 260 },
+        { "action": "wait_ms", "ms": 250 },
+        { "action": "mouse_move_rel", "dx": -720, "dy": 0, "steps": 24, "duration_ms": 420 },
+        { "action": "wait_ms", "ms": 250 },
+        { "action": "mouse_move_rel", "dx": 360, "dy": 0, "steps": 16, "duration_ms": 260 }
+      ]
+    },
+    "minecraft_walk_forward_jump": {
+      "description": "Avança caminhando para frente e salta um bloco usando scan codes W + Space.",
+      "verify_changed": true,
+      "verify_roi": "full",
+      "parameters": {
+        "walk_ms": {
+          "type": "integer",
+          "default": 1400,
+          "description": "Tempo inicial andando para frente em ms."
+        }
+      },
+      "steps": [
+        { "action": "key_down", "key": "w" },
+        { "action": "wait_ms", "ms": "{{walk_ms}}" },
+        { "action": "key_tap", "key": "space", "hold_ms": 75 },
+        { "action": "wait_ms", "ms": 650 },
+        { "action": "key_up", "key": "w" }
+      ]
+    },
+    "minecraft_open_inventory": {
+      "description": "Abre ou fecha o inventário no Minecraft (tecla E) e verifica mudança de tela.",
+      "verify_changed": true,
+      "verify_roi": "center",
+      "parameters": {},
+      "steps": [
+        { "action": "key_tap", "key": "e", "hold_ms": 60 },
+        { "action": "wait_ms", "ms": 320 }
+      ]
+    },
+    "minecraft_mine_forward": {
+      "description": "Segura o botão esquerdo do mouse para minerar o bloco à frente por uma duração controlada.",
+      "verify_changed": true,
+      "verify_roi": "center",
+      "parameters": {
+        "duration_ms": {
+          "type": "integer",
+          "default": 1200,
+          "description": "Tempo segurando o botão esquerdo em ms."
+        }
+      },
+      "steps": [
+        { "action": "mouse_hold", "button": "left", "duration_ms": "{{duration_ms}}" },
+        { "action": "wait_ms", "ms": 150 }
+      ]
+    }
+  }
+}

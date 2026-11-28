@@ -40,7 +40,7 @@ use crate::worker::{self, ApiJob, CliJob, WorkerEnv, WorkerRun};
 const LEAD_UNIT: &str = "lead";
 const LEAD_PHASE: &str = "lead";
 /// `text::complexity` from which a "chat" triage is treated as a task.
-const TASK_COMPLEXITY: f32 = 0.55;
+const TASK_COMPLEXITY: f32 = 0.72;
 const TURN_QUEUE: usize = 16;
 /// Tarefas orquestradas ao mesmo tempo em segundo plano (as outras esperam a vez).
 const MAX_BACKGROUND_TASKS: usize = 3;
@@ -361,6 +361,7 @@ struct Inner {
     bg_slots: Arc<Semaphore>,
     /// Imagens do pedido atual (vão na última mensagem do usuário).
     images: Mutex<Vec<Vec<u8>>>,
+    modules: RwLock<Option<Arc<sage_core::ModuleRegistry>>>,
 }
 
 /// The orchestrator brain. Cheap to clone (shared state).
@@ -427,6 +428,7 @@ impl Brain {
                 bg_runs: Mutex::new(BTreeMap::new()),
                 bg_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_TASKS)),
                 images: Mutex::new(Vec::new()),
+                modules: RwLock::new(None),
             }),
         }
     }
@@ -477,6 +479,11 @@ impl Brain {
     /// Answers a `ConfirmRequest` (`Command::Confirm`).
     pub fn confirm(&self, id: &str, yes: bool) -> bool {
         self.inner.confirmer.answer(id, yes)
+    }
+
+    /// Conecta o registro de módulos do S.A.G.E.
+    pub fn set_modules(&self, modules: Arc<sage_core::ModuleRegistry>) {
+        *self.inner.modules.write().unwrap_or_else(PoisonError::into_inner) = Some(modules);
     }
 
     /// Re-reads `playbooks.yaml` when the brain was built from a file.
@@ -671,7 +678,25 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
 
     fn with_recall(&self, system: String, recall: &str) -> String {
         let system = self.with_access(system);
+        let catalog = self.modules_catalog();
+        let system = if catalog.trim().is_empty() {
+            system
+        } else {
+            format!("{system}\n\n{catalog}")
+        };
         if recall.trim().is_empty() { system } else { format!("{system}\n\n{recall}") }
+    }
+
+    fn modules_catalog(&self) -> String {
+        if let Some(reg) = self.inner.modules.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            return reg.catalog_prompt();
+        }
+        let p = sage_core::paths::modules();
+        if p.is_dir() {
+            sage_core::ModuleRegistry::open(&p).catalog_prompt()
+        } else {
+            String::new()
+        }
     }
 
     /// Acrescenta o lembrete de acesso total quando ele está ligado.
@@ -703,7 +728,7 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
     fn triage_chain(&self, pb: &Playbooks, cfg: &CfgView) -> Vec<ModelRef> {
         let mut chain: Vec<ModelRef> = pb.triage.clone();
         chain.extend(cfg.fast.iter().cloned());
-        chain.extend(self.lead_chain(pb, cfg));
+        chain.extend(self.lead_chain(pb, cfg).into_iter().filter(|m| !is_cli_provider(&m.provider)));
         dedup(chain)
     }
 
@@ -770,15 +795,87 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
             .collect();
         let mut last_err: Option<LlmError> = None;
         for (i, m) in usable.iter().enumerate() {
+            if is_cli_provider(&m.provider) {
+                let Some(cli) = self.inner.hub.agent(&m.provider).filter(|a| a.installed()) else { continue };
+                let mut prompt = String::new();
+                if !req.system.trim().is_empty() {
+                    prompt.push_str(req.system.trim());
+                    prompt.push_str("\n\n");
+                }
+                for msg in &req.messages {
+                    prompt.push_str(&msg.text);
+                    prompt.push_str("\n\n");
+                }
+                if req.json {
+                    prompt.push_str("Responda APENAS com um único objeto JSON válido, sem markdown extra e sem executar comandos de escrita.\n");
+                }
+                let task = sage_core::llm::AgentTask {
+                    id: format!("lead-{}", new_run_id()),
+                    prompt,
+                    model: m.model.clone(),
+                    effort: m.effort.clone(),
+                    mode: AgentMode::ReadOnly,
+                    cwd: sage_core::paths::root().to_path_buf(),
+                    timeout_secs: 180,
+                    resume_session: None,
+                };
+                let sink = stream.map(|s| worker::stream_sink(&self.inner.bus, s));
+                let res = tokio::select! {
+                    _ = cancel.cancelled() => return Err(LlmError::Other(anyhow::anyhow!("execução cancelada"))),
+                    r = cli.run(task, sink) => r,
+                };
+                match res {
+                    Ok(out)
+                        if matches!(out.status, WorkerStatus::Done | WorkerStatus::DoneWithConcerns)
+                            && !out.text.trim().is_empty()
+                            && (!req.json || jsonx::extract_object(&out.text).is_some()) =>
+                    {
+                        if let Some(run) = run {
+                            lock(&run.env.budget).record(&out.usage);
+                        }
+                        return Ok((
+                            ChatResponse {
+                                text: out.text,
+                                thoughts: String::new(),
+                                usage: out.usage,
+                                model: ModelRef::clone(m),
+                            },
+                            ModelRef::clone(m),
+                        ));
+                    }
+                    Ok(out) => {
+                        let limited = self.inner.quota.observe_outcome(&m.provider, &out);
+                        if limited && let Some(next) = usable.get(i + 1) && next.provider != m.provider {
+                            self.note_switch(run, &m.provider, &next.provider);
+                        }
+                        let detail = if out.summary.trim().is_empty() { "agente CLI não retornou resposta".to_string() } else { out.summary };
+                        tracing::warn!("agente lead {} falhou: {detail}", m.label());
+                        last_err = Some(if limited {
+                            LlmError::RateLimited { provider: m.provider.clone(), detail, retry_after_secs: None }
+                        } else {
+                            LlmError::Provider { provider: m.provider.clone(), detail }
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("agente lead {} erro: {e}", m.label());
+                        last_err = Some(LlmError::Provider { provider: m.provider.clone(), detail: e.to_string() });
+                    }
+                }
+                continue;
+            }
             let Some(llm) = self.inner.hub.llm(m) else { continue };
             let mut this_req = req.clone();
             if m.effort.is_some() {
                 this_req.thinking.clone_from(&m.effort);
             }
             let sink = stream.map(|s| worker::stream_sink(&self.inner.bus, s));
+            let call_timeout = Duration::from_secs(if run.is_some() { 60 } else { 20 });
             let res = tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Other(anyhow::anyhow!("execução cancelada"))),
-                r = llm.chat(this_req, sink) => r,
+                r = tokio::time::timeout(call_timeout, llm.chat(this_req, sink)) => match r {
+                    Ok(inner) => inner,
+                    Err(_) => Err(LlmError::Timeout(call_timeout.as_secs())),
+                },
             };
             match res {
                 Ok(resp) => {
@@ -857,14 +954,30 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
         }
         let prompts = &self.inner.prompts;
         let heuristic_task = prompts.looks_like_task(text) && prompts.complexity(text) >= TASK_COMPLEXITY;
+        let screen_task = sage_core::text::needs_screen_context(text);
         match triage {
-            Some(t) if t.kind == TurnKind::Task || (t.kind == TurnKind::Chat && heuristic_task) => {
+            Some(t)
+                if t.kind == TurnKind::Task
+                    || (t.kind == TurnKind::Chat
+                        && ((heuristic_task && (t.reply.is_empty() || prompts.complexity(text) >= 0.78))
+                            || screen_task)) =>
+            {
                 self.acknowledge(text, &t.reply);
                 self.start_task(text, &cfg, cancel).await
             }
+            Some(t) if t.kind == TurnKind::Chat && claims_unverified_action(&t.reply) => {
+                // Bloqueia alucinação: o modelo disse que tirou print/clicou/abriu/editou no modo chat (0 ferramentas).
+                tracing::warn!("anti-alucinação: resposta chat bloqueada por alegar ação sem ferramenta");
+                if prompts.looks_like_task(text) || screen_task {
+                    self.acknowledge(text, "");
+                    self.start_task(text, &cfg, cancel).await
+                } else {
+                    self.honest_chat_reply(text, &cfg, cancel).await
+                }
+            }
             Some(t) if t.kind == TurnKind::Action => match t.action {
                 Some(action) => self.single_action(text, &cfg, &action, t.params, &t.reply, t.emotion, cancel).await,
-                None if heuristic_task => {
+                None if heuristic_task || screen_task => {
                     self.acknowledge(text, &t.reply);
                     self.start_task(text, &cfg, cancel).await
                 }
@@ -872,11 +985,37 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
             },
             Some(t) if !t.reply.is_empty() => TurnOutcome::text(TurnKind::Chat, t.reply, t.emotion),
             Some(_) => self.chat_reply(text, &cfg, cancel).await,
-            None if heuristic_task => {
+            None if heuristic_task || screen_task => {
                 self.acknowledge(text, "");
                 self.start_task(text, &cfg, cancel).await
             }
             None => self.chat_reply(text, &cfg, cancel).await,
+        }
+    }
+
+    /// Resposta de chat com aviso explícito de que NENHUMA ferramenta foi executada (usado quando a triagem alucina ação).
+    async fn honest_chat_reply(&self, text: &str, cfg: &CfgView, cancel: &CancellationToken) -> TurnOutcome {
+        let pb = self.playbooks();
+        let mut messages = self.history_messages();
+        messages.push(self.user_message(text));
+        let system = format!(
+            "{}\n\nATENÇÃO CRÍTICA: NENHUMA ferramenta foi executada neste turno. É PROIBIDO dizer que você tirou print, \
+olhou a tela, clicou, abriu, editou ou verificou algo. Se o usuário estava apenas dando uma instrução ou feedback, \
+reconheça com honestidade que entendeu e que vai aplicar nas próximas tarefas (sem fingir que já executou agora).",
+            self.with_memory(self.inner.prompts.chat(cfg.user_name.as_deref(), true))
+        );
+        let req = ChatRequest {
+            system,
+            messages,
+            temperature: Some(0.3),
+            max_tokens: Some(1024),
+            json: false,
+            thinking: None,
+        };
+        let chain = self.triage_chain(&pb, cfg);
+        match self.call_chain(&chain, &req, Some("chat"), None, cancel).await {
+            Ok((resp, _)) if !resp.text.trim().is_empty() => TurnOutcome::text(TurnKind::Chat, resp.text.trim(), Some("envergonhado".into())),
+            _ => TurnOutcome::text(TurnKind::Chat, "Entendido — ainda não executei nenhuma ação neste turno, mas vou seguir essa verificação nas tarefas.", Some("alerta".into())),
         }
     }
 
@@ -887,7 +1026,7 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
         let text = if !reply.is_empty() && reply.chars().count() <= 220 {
             reply.to_string()
         } else {
-            ack_text(request).to_string()
+            ack_text(request)
         };
         self.inner.bus.emit(SageEvent::Reply { spoken: text.clone(), full: text, emotion: Some("determinado".into()) });
         self.inner.bus.status(AppStatus::Orchestrating, "Planejando...");
@@ -1073,8 +1212,19 @@ Resultado da ferramenta:
             low_quota_ok: tokio::sync::Mutex::new(None),
         };
         let bus = &self.inner.bus;
-        bus.status(AppStatus::Orchestrating, "Escolhendo o playbook...");
 
+        // Passo 1: definir escopo + critério de verificação e checar se o S.A.G.E. é capaz.
+        bus.status(AppStatus::Orchestrating, "Definindo escopo e checando capacidade...");
+        let assessment = if cancel.is_cancelled() {
+            ScopeAssessment::default_for(request)
+        } else {
+            self.assess_scope(&ctx).await
+        };
+        if !assessment.capable && !assessment.missing_capability.is_empty() && !cancel.is_cancelled() {
+            self.try_build_missing_module(&ctx, &assessment.missing_capability, &assessment.module_scope).await;
+        }
+
+        bus.status(AppStatus::Orchestrating, "Escolhendo o playbook...");
         let choice = self.pick_playbook(&ctx).await;
         let playbook = pb.playbook(&choice.playbook).cloned().unwrap_or_default();
         bus.status(AppStatus::Orchestrating, format!("Planejando ({})...", choice.playbook));
@@ -1094,69 +1244,141 @@ Resultado da ferramenta:
 
         let mut waves: Vec<WaveReport> = Vec::new();
         let mut missing: Vec<String> = Vec::new();
-        let mut prior = String::new();
         let mut note: Option<String> = None;
-        let mut downgrade = false;
+        let mut active_scope = assessment.scope.clone();
+        let verify_how = assessment.verify_how.clone();
+        const MAX_VERIFY_ATTEMPTS: u8 = 3;
 
-        if lead_alone && !cancel.is_cancelled() {
-            let unit = lead_unit(request, &playbook);
-            bus.status(AppStatus::Orchestrating, "Resolvendo eu mesmo...");
-            let rep = self.run_unit(&ctx, &unit, "", false).await;
-            waves.push(WaveReport { phase: unit.phase.clone(), workers: vec![rep] });
-        }
-        for (wi, wave) in plan.waves.iter().enumerate() {
-            if cancel.is_cancelled() {
-                note = Some(STOPPED_NOTE.to_string());
-            } else {
-                let (state, warned, pct, when_low) = {
-                    let mut b = lock(&ctx.env.budget);
-                    let warned = b.take_warning();
-                    (b.state(), warned, b.percent(), b.when_low)
-                };
-                if warned {
-                    self.notice(&format!("Orçamento da execução em {pct:.0}%."));
+        for attempt in 1..=MAX_VERIFY_ATTEMPTS {
+            let mut attempt_waves: Vec<WaveReport> = Vec::new();
+            let mut prior = String::new();
+            let mut downgrade = false;
+            note = None;
+
+            let scoped_brief = format!(
+                "{}\n\nESCOPO DEFINIDO (tentativa {attempt}/{MAX_VERIFY_ATTEMPTS}):\n{}\n\nCOMO CONFIRMAR A CONCLUSÃO:\n{}",
+                request.trim(),
+                active_scope.trim(),
+                verify_how.trim()
+            );
+
+            if lead_alone && !cancel.is_cancelled() {
+                let mut unit = lead_unit(&scoped_brief, &playbook);
+                if attempt > 1 {
+                    unit.id = format!("{LEAD_UNIT}-t{attempt}");
                 }
-                match state {
-                    BudgetState::Exhausted => {
-                        note = Some("O orçamento da execução acabou; parei antes das próximas fases.".to_string());
-                    }
-                    BudgetState::Low => match when_low {
-                        WhenLow::Stop => note = Some("Orçamento baixo; parei antes das próximas fases.".to_string()),
-                        WhenLow::FinishAndReport if wi > 0 => {
-                            note = Some("Orçamento baixo; terminei o que estava em andamento e parei.".to_string());
-                        }
-                        WhenLow::FinishAndReport => {}
-                        WhenLow::DowngradeTier => downgrade = true,
-                    },
-                    BudgetState::Healthy => {}
-                }
+                bus.status(AppStatus::Orchestrating, format!("Executando e verificando (tentativa {attempt}/{MAX_VERIFY_ATTEMPTS})..."));
+                let rep = self.run_unit(&ctx, &unit, "", false).await;
+                attempt_waves.push(WaveReport { phase: unit.phase.clone(), workers: vec![rep] });
             }
-            if note.is_some() {
-                for w in &plan.waves[wi..] {
-                    missing.extend(w.units.iter().map(|u| format!("{} ({})", u.id, w.phase)));
+            for (wi, wave) in plan.waves.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    note = Some(STOPPED_NOTE.to_string());
+                } else {
+                    let (state, warned, pct, when_low) = {
+                        let mut b = lock(&ctx.env.budget);
+                        let warned = b.take_warning();
+                        (b.state(), warned, b.percent(), b.when_low)
+                    };
+                    if warned {
+                        self.notice(&format!("Orçamento da execução em {pct:.0}%."));
+                    }
+                    match state {
+                        BudgetState::Exhausted => {
+                            note = Some("O orçamento da execução acabou; parei antes das próximas fases.".to_string());
+                        }
+                        BudgetState::Low => match when_low {
+                            WhenLow::Stop => note = Some("Orçamento baixo; parei antes das próximas fases.".to_string()),
+                            WhenLow::FinishAndReport if wi > 0 => {
+                                note = Some("Orçamento baixo; terminei o que estava em andamento e parei.".to_string());
+                            }
+                            WhenLow::FinishAndReport => {}
+                            WhenLow::DowngradeTier => downgrade = true,
+                        },
+                        BudgetState::Healthy => {}
+                    }
                 }
+                if note.is_some() {
+                    for w in &plan.waves[wi..] {
+                        missing.extend(w.units.iter().map(|u| format!("{} ({})", u.id, w.phase)));
+                    }
+                    break;
+                }
+                bus.status(AppStatus::Orchestrating, format!("Fase {}: {} worker(s)", wave.phase, wave.units.len()));
+                let sem = Semaphore::new(ctx.pb.max_concurrent());
+                let prior_with_scope = if attempt == 1 {
+                    prior.clone()
+                } else {
+                    format!("ESCOPO REDEFINIDO (tentativa {attempt}): {active_scope}\nCRITÉRIO DE CONFIRMAÇÃO: {verify_how}\n{prior}")
+                };
+                let reports = {
+                    let (ctx_ref, sem_ref, prior_ref) = (&ctx, &sem, prior_with_scope.as_str());
+                    join_all(wave.units.iter().map(|u| async move {
+                        let _permit = sem_ref.acquire().await.ok();
+                        self.run_unit(ctx_ref, u, prior_ref, downgrade).await
+                    }))
+                    .await
+                };
+                for r in &reports {
+                    prior.push_str(&format!(
+                        "- [{}] {} ({}, tool_calls={}): {}\n",
+                        r.phase,
+                        r.id,
+                        status_label(r.status),
+                        r.tool_calls,
+                        clip(&r.summary, 300)
+                    ));
+                }
+                attempt_waves.push(WaveReport { phase: wave.phase.clone(), workers: reports });
+            }
+
+            waves.extend(attempt_waves.iter().cloned());
+
+            if cancel.is_cancelled() || note.is_some() {
                 break;
             }
-            bus.status(AppStatus::Orchestrating, format!("Fase {}: {} worker(s)", wave.phase, wave.units.len()));
-            let sem = Semaphore::new(ctx.pb.max_concurrent());
-            let reports = {
-                let (ctx_ref, sem_ref, prior_ref) = (&ctx, &sem, prior.as_str());
-                join_all(wave.units.iter().map(|u| async move {
-                    let _permit = sem_ref.acquire().await.ok();
-                    self.run_unit(ctx_ref, u, prior_ref, downgrade).await
-                }))
-                .await
-            };
-            for r in &reports {
-                prior.push_str(&format!(
-                    "- [{}] {} ({}): {}\n",
-                    r.phase,
-                    r.id,
-                    status_label(r.status),
-                    clip(&r.summary, 300)
-                ));
+
+            // Passo 4: conferir com evidência real se a tarefa foi realmente concluída.
+            bus.status(AppStatus::Orchestrating, "Confirmando conclusão com evidência real...");
+            let check = self.verify_task(&ctx, &active_scope, &verify_how, &attempt_waves, attempt).await;
+            if check.verified {
+                break;
             }
-            waves.push(WaveReport { phase: wave.phase.clone(), workers: reports });
+
+            // Passo 5: não confirmou -> diagnosticar erro, criar módulo se faltar, redefinir escopo e tentar de novo.
+            let diag = if check.diagnosis.trim().is_empty() {
+                "A verificação não encontrou evidência concreta de conclusão.".to_string()
+            } else {
+                check.diagnosis.clone()
+            };
+            if attempt < MAX_VERIFY_ATTEMPTS && !cancel.is_cancelled() {
+                if !check.needs_module.trim().is_empty() {
+                    let scope = if check.needs_module.to_lowercase().contains("aba")
+                        || check.needs_module.to_lowercase().contains("interface")
+                        || check.needs_module.to_lowercase().contains("configura")
+                        || check.needs_module.to_lowercase().contains("volume")
+                        || check.needs_module.to_lowercase().contains("native")
+                    {
+                        "native"
+                    } else {
+                        "module"
+                    };
+                    self.try_build_missing_module(&ctx, &check.needs_module, scope).await;
+                }
+                let next_scope = if check.redefined_scope.trim().is_empty() {
+                    format!("{active_scope}\nErro anterior: {diag}. Corrija o problema, execute a ação real e confirme com evidência (ex.: print/saída).")
+                } else {
+                    format!("{}\n(Corrigindo erro anterior: {diag})", check.redefined_scope.trim())
+                };
+                active_scope = next_scope;
+                bus.status(
+                    AppStatus::Orchestrating,
+                    format!("Não confirmado — redefinindo escopo (tentativa {}/{MAX_VERIFY_ATTEMPTS})...", attempt + 1),
+                );
+                tracing::info!("verificação falhou na tentativa {attempt}: {diag}; tentando novamente");
+            } else {
+                missing.push(format!("Verificação final falhou após {attempt} tentativa(s): {diag}"));
+            }
         }
 
         let stopped = cancel.is_cancelled();
@@ -1216,7 +1438,114 @@ Resultado da ferramenta:
     }
 
     fn lead_system(&self, ctx: &RunCtx) -> String {
-        templates::lead_system(&self.with_recall(self.inner.prompts.lead(ctx.cfg.user_name.as_deref()), &ctx.recall), &ctx.pb.principles)
+        let mut base = templates::lead_system(
+            &self.with_recall(self.inner.prompts.lead(ctx.cfg.user_name.as_deref()), &ctx.recall),
+            &ctx.pb.principles,
+        );
+        base.push_str(
+            "\n\nAUTO-ARQUITETURA E ROTEAMENTO DE DOCUMENTAÇÃO DO S.A.G.E.:\n\
+- O S.A.G.E. é um workspace Rust Cargo em C:\\SAGE: `app/src/settings.rs` (abas de Configurações egui), `app/src/ui.rs`, `app/src/runtime.rs`, `crates/sage-core/src/config.rs` (Config), `crates/sage-voice/src/` (áudio/TTS/SFX com rodio), `crates/sage-brain/src/`, `crates/sage-tools/src/`, `crates/sage-providers/src/`.\n\
+- Módulos em `C:\\SAGE\\modules\\<id>\\` são declarativos (`MODULE.yaml`, `INSTRUCTIONS.md`, `config.json`, `scripts/*`). NUNCA crie um crate Rust `cdylib` dentro de `modules/`.\n\
+- Sempre que uma tarefa envolver alterar o próprio S.A.G.E., instrua os workers a ler PRIMEIRO `docs/INDEX.md` (roteamento para subdocumentações temáticas) e `docs/FUNCTION_INDEX.md` (índice exato de arquivo:linha das funções).\n\
+- Adapte os subagents de acordo com a complexidade da tarefa: use `tier: \"cheap\"` para leituras/scouts simples, `tier: \"standard\"` para implementações rotineiras/scripts e `tier: \"strong\"` (Neon medium / Opus 5.5 medium) para arquitetura, UI egui, motor de áudio ou código Rust multi-crate.\n\
+- Para criar um módulo + integração nativa (UI/Config/Áudio), prefira `module_build` com `scope: \"native\"` ou um único worker `kind: \"code\"` focado que edita os crates Rust e cria o manifesto em `modules/<id>/`, validando com `cargo check --workspace` e `cargo test --workspace`.\n"
+        );
+        base
+    }
+
+    async fn assess_scope(&self, ctx: &RunCtx) -> ScopeAssessment {
+        let specs = self.inner.tools.specs();
+        let call = Call {
+            chain: &ctx.lead_chain,
+            system: self.lead_system(ctx),
+            user: templates::scope_prompt(&ctx.request, &specs),
+            stream: None,
+            max_tokens: Some(512),
+        };
+        let req = ChatRequest {
+            system: call.system,
+            messages: vec![Message::user(call.user)],
+            temperature: Some(0.2),
+            max_tokens: call.max_tokens,
+            json: true,
+            thinking: None,
+        };
+        let Ok((resp, _)) = self.call_chain(call.chain, &req, None, Some(ctx), &ctx.env.cancel).await else {
+            return ScopeAssessment::default_for(&ctx.request);
+        };
+        parse_scope(&resp.text).unwrap_or_else(|| ScopeAssessment::default_for(&ctx.request))
+    }
+
+    async fn verify_task(
+        &self,
+        ctx: &RunCtx,
+        scope: &str,
+        verify_how: &str,
+        waves: &[WaveReport],
+        attempt: u8,
+    ) -> VerifyOutcome {
+        let workers: Vec<&WorkerReport> = waves.iter().flat_map(|w| w.workers.iter()).collect();
+        let any_failed = workers.iter().any(|w| matches!(w.status, WorkerStatus::Failed | WorkerStatus::Blocked));
+        let total_tools: u32 = workers.iter().map(|w| w.tool_calls).sum();
+        // Workers CLI (agy/claude/codex) executam suas próprias ferramentas internamente (tool_calls == 0 no relatório da API).
+        let needs_api_tools = workers
+            .iter()
+            .any(|w| w.kind == "pc" && !is_cli_provider(&w.provider));
+
+        // Verificação programática anti-alucinação: se exigia ação via API no PC e rodou 0 ferramentas, rejeita.
+        if needs_api_tools && total_tools == 0 && !any_failed {
+            // Só permite 0 tool_calls se a toolbox estiver realmente vazia (ex.: testes sem ferramentas).
+            if !self.inner.tools.specs().is_empty() {
+                return VerifyOutcome {
+                    verified: false,
+                    diagnosis: "Nenhuma ferramenta foi executada para realizar ou confirmar a tarefa.".into(),
+                    redefined_scope: format!("{scope} (Execute as ferramentas reais e confirme o resultado antes de concluir.)"),
+                    needs_module: String::new(),
+                };
+            }
+        }
+
+        let req = ChatRequest {
+            system: self.lead_system(ctx),
+            messages: vec![Message::user(templates::verify_prompt(&ctx.request, scope, verify_how, waves, attempt))],
+            temperature: Some(0.1),
+            max_tokens: Some(512),
+            json: true,
+            thinking: None,
+        };
+        match self.call_chain(&ctx.lead_chain, &req, None, Some(ctx), &ctx.env.cancel).await {
+            Ok((resp, _)) => parse_verify(&resp.text).unwrap_or_else(|| VerifyOutcome {
+                verified: !any_failed,
+                diagnosis: if any_failed { "Um ou mais workers falharam ou ficaram bloqueados.".into() } else { String::new() },
+                redefined_scope: String::new(),
+                needs_module: String::new(),
+            }),
+            Err(_) => VerifyOutcome {
+                verified: !any_failed,
+                diagnosis: if any_failed { "Um ou mais workers falharam.".into() } else { String::new() },
+                redefined_scope: String::new(),
+                needs_module: String::new(),
+            },
+        }
+    }
+
+    async fn try_build_missing_module(&self, ctx: &RunCtx, capability: &str, scope: &str) {
+        if !self.inner.tools.specs().iter().any(|s| s.name == "module_build") {
+            return;
+        }
+        let scope = if scope.eq_ignore_ascii_case("native") { "native" } else { "module" };
+        self.inner.bus.status(AppStatus::Orchestrating, format!("Construindo módulo ({scope}) para: {}...", clip(capability, 48)));
+        let args = serde_json::json!({ "goal": capability, "scope": scope });
+        let res = tokio::select! {
+            _ = ctx.env.cancel.cancelled() => ToolResult::err("Construção de módulo cancelada."),
+            r = self.inner.tools.call("module_build", args) => r,
+        };
+        self.inner.bus.emit(SageEvent::WorkerTool {
+            worker: "module-builder".to_string(),
+            tool: "module_build".to_string(),
+            args: clip(capability, 200),
+            ok: res.ok,
+        });
     }
 
     async fn pick_playbook(&self, ctx: &RunCtx) -> PlaybookChoice {
@@ -1681,21 +2010,122 @@ Resultado da ferramenta:
     }
 }
 
-/// Resposta imediata para uma tarefa (variada, mas estável para o mesmo pedido).
-fn ack_text(request: &str) -> &'static str {
-    const ACKS: &[&str] = &[
-        "Entendido. Já comecei: vou dividir o trabalho em partes e te aviso quando terminar.",
-        "Pode deixar, já estou cuidando disso. Te conto o resultado assim que ficar pronto.",
-        "Certo! Vou distribuir isso entre os meus clones e já volto com o resultado.",
-        "Combinado. Estou planejando agora e começo a executar em seguida; te aviso no fim.",
+/// Resposta imediata específica (fallback quando a triagem não escreve a frase própria).
+fn ack_text(request: &str) -> String {
+    let titulo = short_title(request);
+    if titulo == "Tarefa" {
+        "Certo, vou executar e confirmar isso agora; já te retorno com o resultado.".to_string()
+    } else {
+        format!("Certo — vou começar agora: {titulo}. Assim que executar e confirmar, te retorno.")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScopeAssessment {
+    scope: String,
+    verify_how: String,
+    capable: bool,
+    missing_capability: String,
+    module_scope: String,
+}
+
+impl ScopeAssessment {
+    fn default_for(request: &str) -> Self {
+        Self {
+            scope: request.trim().to_string(),
+            verify_how: "Confirmar o resultado com evidência real (saída de comando ou screenshot se envolver tela/navegador).".into(),
+            capable: true,
+            missing_capability: String::new(),
+            module_scope: "module".into(),
+        }
+    }
+}
+
+fn parse_scope(text: &str) -> Option<ScopeAssessment> {
+    let v = jsonx::extract_object(text)?;
+    let scope = jsonx::str_field(&v, "scope").trim().to_string();
+    let verify_how = jsonx::str_field(&v, "verify_how").trim().to_string();
+    if scope.is_empty() && verify_how.is_empty() {
+        return None;
+    }
+    let capable = v.get("capable").and_then(Value::as_bool).unwrap_or(true);
+    let missing_capability = jsonx::str_field(&v, "missing_capability").trim().to_string();
+    let module_scope = match jsonx::str_field(&v, "module_scope").trim().to_lowercase().as_str() {
+        "native" | "nativo" | "rust" => "native".to_string(),
+        _ => "module".to_string(),
+    };
+    Some(ScopeAssessment { scope, verify_how, capable, missing_capability, module_scope })
+}
+
+#[derive(Debug, Clone)]
+struct VerifyOutcome {
+    verified: bool,
+    diagnosis: String,
+    redefined_scope: String,
+    needs_module: String,
+}
+
+fn parse_verify(text: &str) -> Option<VerifyOutcome> {
+    let v = jsonx::extract_object(text)?;
+    let verified = v.get("verified")?.as_bool()?;
+    Some(VerifyOutcome {
+        verified,
+        diagnosis: jsonx::str_field(&v, "diagnosis").trim().to_string(),
+        redefined_scope: jsonx::str_field(&v, "redefined_scope").trim().to_string(),
+        needs_module: jsonx::str_field(&v, "needs_module").trim().to_string(),
+    })
+}
+
+/// Detecta respostas de `chat` (0 ferramentas executadas) que mentem/alucinam ter realizado uma ação real no PC.
+pub(crate) fn claims_unverified_action(reply: &str) -> bool {
+    let low = reply.to_lowercase();
+    const FAKE_CLAIMS: &[&str] = &[
+        "tirei o print",
+        "tirei um print",
+        "captura está na sua tela",
+        "captura esta na sua tela",
+        "confirmei que o player",
+        "confirmei visualmente",
+        "verifiquei na tela",
+        "já cliquei",
+        "ja cliquei",
+        "cliquei no botão",
+        "cliquei no botao",
+        "editei o arquivo",
+        "compilei o projeto",
+        "atualizei o código",
+        "atualizei o codigo",
+        "instalei o pacote",
+        "criei o módulo",
+        "criei o modulo",
+        "os pixels não mentem",
+        "os pixels nao mentem",
     ];
-    let h = request.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
-    ACKS[h as usize % ACKS.len()]
+    FAKE_CLAIMS.iter().any(|p| low.contains(p))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claims_unverified_action_detects_lies_and_allows_normal_chat() {
+        assert!(claims_unverified_action("Tirei o print e confirmei que o player carregou corretamente."));
+        assert!(claims_unverified_action("A captura está na sua tela, os pixels não mentem."));
+        assert!(claims_unverified_action("Já cliquei no botão de play e editei o arquivo."));
+        assert!(!claims_unverified_action("2 + 2 é 4."));
+        assert!(!claims_unverified_action("Entendido, nas próximas tarefas vou tirar print para confirmar."));
+    }
+
+    #[test]
+    fn parses_scope_and_verify_json() {
+        let s = parse_scope(r#"{"scope":"Abrir vídeo e tocar","verify_how":"Tirar screenshot","capable":false,"missing_capability":"controle de navegador"}"#).unwrap();
+        assert!(!s.capable);
+        assert_eq!(s.missing_capability, "controle de navegador");
+        let v = parse_verify(r#"{"verified":false,"diagnosis":"Player pausado","redefined_scope":"Clicar no play e tirar novo print","needs_module":""}"#).unwrap();
+        assert!(!v.verified);
+        assert_eq!(v.diagnosis, "Player pausado");
+    }
 
     #[test]
     fn triage_json() {

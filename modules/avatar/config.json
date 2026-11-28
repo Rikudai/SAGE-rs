@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "scale": 1.0,
+  "opacity": 1.0,
+  "draggable": true,
+  "always_on_top": true,
+  "idle_animation": "bounce",
+  "spawn_worker_clones": true
+}

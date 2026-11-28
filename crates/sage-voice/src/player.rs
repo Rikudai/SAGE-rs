@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ enum AudioCommand {
         mp3_bytes: Vec<u8>,
         generation: u64,
     },
+    SetSpeechVolume(f32),
     StopSpeech,
     CheckIdle,
     PlayCue {
@@ -45,6 +46,7 @@ pub struct AudioEngine {
     speech_generation: Arc<AtomicU64>,
     pending_tts_jobs: Arc<AtomicUsize>,
     speaking_flag: Arc<AtomicBool>,
+    speech_volume_bits: Arc<AtomicU32>,
 }
 
 impl AudioEngine {
@@ -54,6 +56,7 @@ impl AudioEngine {
         let speech_generation = Arc::new(AtomicU64::new(1));
         let pending_tts_jobs = Arc::new(AtomicUsize::new(0));
         let speaking_flag = Arc::new(AtomicBool::new(false));
+        let speech_volume_bits = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
 
         // Thread dedicada de saída de áudio (rodio::OutputStream é !Send).
         {
@@ -96,7 +99,21 @@ impl AudioEngine {
             speech_generation,
             pending_tts_jobs,
             speaking_flag,
+            speech_volume_bits,
         }
+    }
+
+    /// Atualiza o volume efetivo de reprodução da fala em tempo real (`0.0..=1.0`).
+    pub fn set_speech_volume(&self, volume: f32) {
+        let clamped = volume.clamp(0.0, 1.0);
+        self.speech_volume_bits
+            .store(clamped.to_bits(), Ordering::SeqCst);
+        let _ = self.audio_tx.send(AudioCommand::SetSpeechVolume(clamped));
+    }
+
+    /// Retorna o último volume efetivo de fala configurado (`0.0..=1.0`).
+    pub fn speech_volume(&self) -> f32 {
+        f32::from_bits(self.speech_volume_bits.load(Ordering::SeqCst))
     }
 
     /// Enfileira texto já higienizado para síntese TTS e reprodução não-bloqueante.
@@ -104,6 +121,11 @@ impl AudioEngine {
         if text.trim().is_empty() {
             return;
         }
+        let eff_vol = cfg.effective_voice_volume();
+        if !cfg.voice_enabled || eff_vol <= 0.0 {
+            return;
+        }
+        self.set_speech_volume(eff_vol);
         let generation = self.speech_generation.load(Ordering::SeqCst);
         self.pending_tts_jobs.fetch_add(1, Ordering::SeqCst);
         if self
@@ -190,11 +212,13 @@ fn run_tts_worker_thread(
 fn ensure_output_stream<'a>(
     stream_slot: &'a mut Option<OutputStream>,
     speech_player_slot: &mut Option<Player>,
+    speech_volume: f32,
 ) -> Option<&'a OutputStream> {
     if stream_slot.is_none() {
         match DeviceSinkBuilder::open_default_sink() {
             Ok(stream) => {
                 let player = Player::connect_new(stream.mixer());
+                player.set_volume(speech_volume.clamp(0.0, 1.0));
                 *speech_player_slot = Some(player);
                 *stream_slot = Some(stream);
             }
@@ -217,6 +241,7 @@ fn run_audio_thread(
 ) {
     let mut stream_slot: Option<OutputStream> = None;
     let mut speech_player: Option<Player> = None;
+    let mut speech_volume: f32 = 1.0;
     let mut cue_players: Vec<Player> = Vec::new();
     let mut sfx_cache: HashMap<PathBuf, Vec<u8>> = HashMap::new();
     let mut speaking_active = false;
@@ -244,7 +269,9 @@ fn run_audio_thread(
                     if generation != speech_generation.load(Ordering::SeqCst) {
                         continue;
                     }
-                    if ensure_output_stream(&mut stream_slot, &mut speech_player).is_none() {
+                    if ensure_output_stream(&mut stream_slot, &mut speech_player, speech_volume)
+                        .is_none()
+                    {
                         continue;
                     }
                     let Some(player) = speech_player.as_ref() else {
@@ -258,6 +285,7 @@ fn run_audio_thread(
                                 media_focus.hold("speak");
                                 bus.status(AppStatus::Speaking, "Falando...");
                             }
+                            player.set_volume(speech_volume);
                             player.append(decoder);
                             player.play();
                         }
@@ -266,13 +294,21 @@ fn run_audio_thread(
                         }
                     }
                 }
+                AudioCommand::SetSpeechVolume(volume) => {
+                    speech_volume = volume.clamp(0.0, 1.0);
+                    if let Some(player) = speech_player.as_ref() {
+                        player.set_volume(speech_volume);
+                    }
+                }
                 AudioCommand::StopSpeech => {
                     if let Some(player) = speech_player.take() {
                         player.stop();
                         player.clear();
                     }
                     if let Some(stream) = stream_slot.as_ref() {
-                        speech_player = Some(Player::connect_new(stream.mixer()));
+                        let player = Player::connect_new(stream.mixer());
+                        player.set_volume(speech_volume);
+                        speech_player = Some(player);
                     }
                     if speaking_active {
                         speaking_active = false;
@@ -286,7 +322,8 @@ fn run_audio_thread(
                 }
                 AudioCommand::PlayCue { path, volume } => {
                     cue_players.retain(|p| !p.empty());
-                    let Some(stream) = ensure_output_stream(&mut stream_slot, &mut speech_player)
+                    let Some(stream) =
+                        ensure_output_stream(&mut stream_slot, &mut speech_player, speech_volume)
                     else {
                         continue;
                     };

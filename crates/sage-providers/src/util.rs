@@ -72,20 +72,53 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
-/// Traduz status HTTP + corpo em `LlmError` (429/cota → RateLimited, 401/403 → Auth).
+/// Tempo base de recuperação para HTTP 503 (saturação/high demand) por provedor gratuito.
+/// - Google Gemini Free Tier: picos de demanda (503 UNAVAILABLE) levam ~3–5 min para normalizar.
+/// - OpenRouter (:free upstream): ~3 min.
+/// - Groq / demais: ~2 min.
+pub fn saturation_cooldown_secs(provider: &str) -> u64 {
+    match provider {
+        "gemini" => 300,     // 5 minutos
+        "openrouter" => 180, // 3 minutos
+        "groq" => 120,       // 2 minutos
+        _ => 120,
+    }
+}
+
+/// Janela padrão de RPM/TPM (65s garante que a janela deslizante de 60s tenha zerado).
+pub const MINUTE_QUOTA_SECS: u64 = 65;
+
+/// Traduz status HTTP + corpo em `LlmError` (429/503 saturação/cota → RateLimited, 401/403 → Auth).
 pub fn http_error(provider: &str, status: u16, retry_header: Option<&str>, body: &str) -> LlmError {
-    let api_key_invalid = {
-        let l = body.to_lowercase();
-        l.contains("api key not valid") || l.contains("api_key_invalid")
-    };
+    let lower = body.to_lowercase();
+    let api_key_invalid = lower.contains("api key not valid") || lower.contains("api_key_invalid");
     if matches!(status, 401 | 403) || (status == 400 && api_key_invalid) {
         return LlmError::Auth { provider: provider.to_string() };
     }
+    let is_daily = lower.contains("perday")
+        || lower.contains("per day")
+        || lower.contains("daily")
+        || lower.contains("free-models-per-day");
+    let is_saturation = status == 503
+        || lower.contains("high demand")
+        || lower.contains("overloaded")
+        || lower.contains("unavailable")
+        || lower.contains("temporarily rate-limited upstream");
+    if is_saturation {
+        let secs = retry_after_secs(retry_header, body).unwrap_or_else(|| saturation_cooldown_secs(provider));
+        return LlmError::RateLimited {
+            provider: provider.to_string(),
+            detail: format!("HTTP {status} (saturação — aguardando {}m): {}", (secs + 59) / 60, truncate_chars(body.trim(), 260)),
+            retry_after_secs: Some(secs),
+        };
+    }
     if matches!(status, 429 | 402) || body.contains("RESOURCE_EXHAUSTED") {
+        let secs = retry_after_secs(retry_header, body)
+            .or(Some(if is_daily { DAILY_QUOTA_SECS } else { MINUTE_QUOTA_SECS }));
         return LlmError::RateLimited {
             provider: provider.to_string(),
             detail: format!("HTTP {status}: {}", truncate_chars(body.trim(), 300)),
-            retry_after_secs: retry_after_secs(retry_header, body),
+            retry_after_secs: secs,
         };
     }
     LlmError::Provider {

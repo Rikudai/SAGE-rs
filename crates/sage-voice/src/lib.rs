@@ -62,6 +62,7 @@ impl Voice {
         let cfg_owned = cfg.borrow().clone();
         let media_focus = MediaFocus::new(cfg_owned.pause_media_while_speaking);
         let engine = AudioEngine::new(bus.clone(), media_focus.clone());
+        engine.set_speech_volume(cfg_owned.effective_voice_volume());
         let sound_cfg = SoundConfig::load();
         let sfx_dir = sage_core::paths::assets().join("sfx");
 
@@ -82,6 +83,11 @@ impl Voice {
         self.media_focus.set_enabled(cfg.pause_media_while_speaking);
         if let Ok(mut guard) = self.cfg.write() {
             *guard = cfg.clone();
+        }
+        let speech_volume = cfg.effective_voice_volume();
+        self.engine.set_speech_volume(speech_volume);
+        if !cfg.voice_enabled || speech_volume <= 0.0 {
+            self.stop_speaking();
         }
     }
 
@@ -107,7 +113,7 @@ impl Voice {
             Ok(g) => g.clone(),
             Err(_) => return,
         };
-        if !cfg_snapshot.voice_enabled {
+        if !cfg_snapshot.voice_enabled || cfg_snapshot.effective_voice_volume() <= 0.0 {
             return;
         }
         let prepared = prepare_speech_text(text, cfg_snapshot.max_speech_sentences);
@@ -137,12 +143,17 @@ impl Voice {
     /// Toca um som de evento (`start`, `listen`, `done`, `error`, `clone_spawn`, `clone_done`...)
     /// de forma não-bloqueante.
     pub fn cue(&self, name: &str) {
-        let sfx_enabled = self
+        let (sfx_enabled, effects_volume) = self
             .cfg
             .read()
-            .map(|c| c.enable_sfx && c.play_audio_cues)
-            .unwrap_or(true);
-        if !sfx_enabled {
+            .map(|c| {
+                (
+                    c.enable_sfx && c.play_audio_cues,
+                    c.effective_effects_volume(),
+                )
+            })
+            .unwrap_or((true, 1.0));
+        if !sfx_enabled || effects_volume <= 0.0 {
             return;
         }
         let resolved = self
@@ -151,7 +162,10 @@ impl Voice {
             .ok()
             .and_then(|sc| sc.resolve_path(name, &self.sfx_dir));
         if let Some((path, volume)) = resolved {
-            self.engine.play_cue(path, volume);
+            let final_volume = compute_cue_volume(volume, effects_volume);
+            if final_volume > 0.0 {
+                self.engine.play_cue(path, final_volume);
+            }
         }
     }
 
@@ -286,6 +300,12 @@ impl Voice {
     }
 }
 
+/// Calcula o volume final de um efeito sonoro multiplicando o volume do evento pelo
+/// volume efetivo de efeitos (`0.0..=1.0`).
+pub fn compute_cue_volume(event_volume: f32, effective_effects_volume: f32) -> f32 {
+    (event_volume.clamp(0.0, 1.0) * effective_effects_volume.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +330,34 @@ mod tests {
 
         let out2 = clean_transcription("Nexo, verifique o vs code", &wake);
         assert_eq!(out2, "verifique o VS Code");
+    }
+
+    #[test]
+    fn voice_update_config_applies_effective_volume_and_mute() {
+        let mut cfg = Config::default();
+        cfg.master_volume = 0.5;
+        cfg.tts_volume = 0.6;
+        cfg.effects_volume = 0.8;
+
+        let bus = EventBus::new();
+        let voice = Voice::new(&cfg, None, bus);
+        assert!((voice.engine.speech_volume() - 0.3).abs() < 1e-6);
+        assert!((compute_cue_volume(0.5, cfg.effective_effects_volume()) - 0.2).abs() < 1e-6);
+
+        // Desligar voz zera o volume efetivo no motor imediatamente
+        cfg.voice_enabled = false;
+        voice.update_config(&cfg);
+        assert_eq!(voice.engine.speech_volume(), 0.0);
+
+        // Reativar voz restaura o volume efetivo
+        cfg.voice_enabled = true;
+        cfg.master_volume = 0.8;
+        cfg.tts_volume = 0.5;
+        voice.update_config(&cfg);
+        assert!((voice.engine.speech_volume() - 0.4).abs() < 1e-6);
+
+        // Desligar efeitos zera o volume efetivo dos cues
+        cfg.enable_sfx = false;
+        assert_eq!(compute_cue_volume(0.7, cfg.effective_effects_volume()), 0.0);
     }
 }

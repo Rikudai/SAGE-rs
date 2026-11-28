@@ -1,0 +1,13 @@
+id: avatar
+name: Avatar Slime
+version: 0.1.0
+kind: core
+subsystem: avatar
+description: Companheiro desktop animado em janela transparente e sempre no topo, com expressões, clones para workers e interatividade.
+enabled: true
+code_paths:
+- crates/sage-avatar/src/lib.rs
+- crates/sage-avatar/src/anim.rs
+- crates/sage-avatar/src/view.rs
+- assets/sprites/
+tools: []

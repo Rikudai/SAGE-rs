@@ -1,0 +1,13 @@
+id: volume-control
+name: Controle de Volume
+version: 1.0.0
+kind: capability
+enabled: true
+description: Controle de volume separado para canal principal, voz (TTS) e efeitos sonoros (SFX), com switches para desligar voz e efeitos na aba Volume das Configurações.
+capabilities: [audio-control, volume-control]
+code_paths:
+  - crates/sage-core/src/config.rs
+  - crates/sage-voice/src/lib.rs
+  - crates/sage-voice/src/player.rs
+  - app/src/settings.rs
+tools: []

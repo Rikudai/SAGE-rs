@@ -1,0 +1,9 @@
+{
+  "provider": "local",
+  "fallback_provider": "edge",
+  "fish_voice_id": "rimuru",
+  "edge_voice": "pt-BR-FranciscaNeural",
+  "local_voice_url": "http://127.0.0.1:5123",
+  "volume": 1.0,
+  "pause_media_during_speech": true
+}

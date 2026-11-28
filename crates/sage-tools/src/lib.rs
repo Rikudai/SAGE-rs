@@ -2,8 +2,10 @@
 
 mod args;
 pub mod memory;
-pub mod skills;
+pub mod module_builder;
+pub mod modules;
 pub mod selfedit;
+pub mod skills;
 pub mod update;
 mod files;
 mod keys;

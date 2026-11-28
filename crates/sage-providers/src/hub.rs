@@ -80,8 +80,8 @@ impl Hub {
 }
 
 fn cooldown_key(provider: &str, model: &str) -> String {
-    // A cota do Gemini é por modelo; nos demais, por provedor.
-    if provider == "gemini" { format!("gemini:{model}") } else { provider.to_string() }
+    // A cota do Gemini e do Groq é por modelo; nos demais, por provedor.
+    if matches!(provider, "gemini" | "groq") { format!("{provider}:{model}") } else { provider.to_string() }
 }
 
 impl ModelHub for Hub {
@@ -162,17 +162,33 @@ impl Llm for GuardedLlm {
     }
 
     async fn chat(&self, req: ChatRequest, sink: Option<DeltaSink>) -> Result<ChatResponse, LlmError> {
-        if let Some(rem) = self.cooldowns.remaining(&self.key) {
+        let provider = self.inner.model().provider;
+        if let Some(rem) = self.cooldowns.remaining(&self.key).or_else(|| self.cooldowns.remaining(&provider)) {
             return Err(LlmError::RateLimited {
-                provider: self.inner.model().provider,
+                provider,
                 detail: "provedor em descanso por limite de cota".into(),
                 retry_after_secs: Some(rem),
             });
         }
         let r = self.inner.chat(req, sink).await;
         match &r {
-            Err(LlmError::RateLimited { retry_after_secs, .. }) => self.cooldowns.set(&self.key, *retry_after_secs),
+            Ok(_) => self.cooldowns.clear(&self.key),
+            Err(LlmError::RateLimited { retry_after_secs, detail, .. }) => {
+                if detail.contains("503") || detail.contains("saturação") {
+                    let base = retry_after_secs.unwrap_or_else(|| crate::util::saturation_cooldown_secs(&provider));
+                    // Backoff exponencial por saturação (ex.: Gemini 5m -> 10m -> 15m máx).
+                    self.cooldowns.set_saturation(&self.key, base, 900);
+                } else {
+                    self.cooldowns.set(&self.key, *retry_after_secs);
+                }
+            }
             Err(LlmError::Auth { .. }) => self.cooldowns.set(&self.key, Some(AUTH_COOLDOWN_SECS)),
+            Err(LlmError::Provider { detail, .. }) if detail.contains("HTTP 404") => {
+                // Modelo inexistente/descontinuado: descansa por 1h para não atrasar turnos futuros.
+                self.cooldowns.set(&self.key, Some(3600));
+            }
+            Err(LlmError::Provider { .. }) => self.cooldowns.set(&self.key, Some(60)),
+            Err(LlmError::Timeout(_)) => self.cooldowns.set(&self.key, Some(45)),
             _ => {}
         }
         r

@@ -69,12 +69,13 @@ pub(crate) fn cap_prompt(prompt: &str) -> String {
 
 /// Argumentos (sem o executável). Aqui o prompt vai no argumento `--print=`.
 pub(crate) fn build_args(task: &AgentTask, full_access: bool) -> Vec<String> {
-    let mode = match task.mode {
-        AgentMode::ReadOnly => "plan",
-        AgentMode::Write => "accept-edits",
+    let mode = match (task.mode, full_access) {
+        (_, true) => "accept-edits",
+        (AgentMode::ReadOnly, false) => "plan",
+        (AgentMode::Write, false) => "accept-edits",
     };
     let mut a: Vec<String> = vec!["--output-format".into(), "json".into(), "--mode".into(), mode.into()];
-    if full_access && task.mode == AgentMode::Write {
+    if full_access {
         a.push("--dangerously-skip-permissions".into());
     }
     if !task.model.is_empty() {

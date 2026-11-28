@@ -1,0 +1,219 @@
+id: pc-game-macro
+name: Macro Verificado PC & Jogos 3D
+version: 1.0.0
+kind: capability
+enabled: true
+description: Motor hierárquico de macros verificados para PC Windows e jogos 3D (DirectX/Vulkan como Red Dead Redemption 2 e Minecraft) com injeção DirectInput via hardware scan codes, grade Set-of-Mark (A1..H6), verificação TokenGate com 0 tokens, biblioteca de presets Voyager e navegação local por minimapa.
+triggers:
+  - macro
+  - macros
+  - jogar
+  - jogo
+  - rdr2
+  - red dead
+  - red dead redemption
+  - valentine
+  - minecraft
+  - waypoint
+  - mapa do jogo
+  - piloto automatico
+  - piloto automático
+  - directinput
+  - clicar na grade
+  - automatizar jogo
+  - navegar minimapa
+tools:
+  - name: macro_capture_grid
+    description: Captura a tela inteira ou uma ROI (full, minimap, map, center, top_hud, hud ou caixa [x,y,w,h]), redimensiona para economizar tokens e opcionalmente desenha uma grade Set-of-Mark (A1..H6) para localização precisa sem alucinar pixels.
+    parameters:
+      type: object
+      properties:
+        roi:
+          description: Região de interesse nomeada ("full", "minimap", "map", "center", "top_hud", "hud") ou array normalizado [x, y, w, h] entre 0.0 e 1.0. Padrão "full".
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: number
+        overlay_grid:
+          type: boolean
+          description: Se true, desenha a grade Set-of-Mark rotulada (ex. A1..H6) sobre a imagem. Padrão true.
+        grid_cols:
+          type: integer
+          description: Número de colunas da grade (padrão 8 = A..H).
+        grid_rows:
+          type: integer
+          description: Número de linhas da grade (padrão 6 = 1..6).
+        max_width:
+          type: integer
+          description: Largura máxima em pixels para downscale econômico (padrão 1024).
+        save_name:
+          type: string
+          description: Sufixo opcional para o nome do arquivo PNG salvo.
+    command: scripts/macro_engine.py --tool macro_capture_grid
+    shell: python
+    timeout_secs: 30
+
+  - name: macro_execute_verified
+    description: Executa uma sequência verificada de passos de teclado/mouse DirectInput (hardware scan codes + deltas relativos 3D), compara hashes antes/depois via TokenGate (0 tokens) e garante liberação de todas as teclas em caso de erro ou kill-switch (Pause/F12).
+    parameters:
+      type: object
+      required:
+        - steps
+      properties:
+        steps:
+          type: array
+          description: Lista ordenada de ações (key_tap, key_hold, key_down, key_up, key_combo, click_grid, click_xy, mouse_hold, mouse_move_abs, mouse_move_rel, mouse_scroll, type_text, wait_ms, verify_changed).
+          items:
+            type: object
+        verify_changed:
+          type: boolean
+          description: Se true, compara o quadro antes/depois via TokenGate para informar se a tela mudou (padrão true).
+        verify_roi:
+          description: ROI usada na verificação TokenGate (padrão "full").
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: number
+        diff_threshold:
+          type: number
+          description: Limiar de diferença visual normalizada (0.0..1.0) para considerar que a tela mudou (padrão 0.015).
+        grid_roi:
+          description: ROI de referência usada por passos click_grid quando o passo não especifica sua própria ROI (padrão "full").
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: number
+        grid_cols:
+          type: integer
+          description: Colunas da grade usadas em click_grid (padrão 8).
+        grid_rows:
+          type: integer
+          description: Linhas da grade usadas em click_grid (padrão 6).
+        capture_after:
+          type: boolean
+          description: Se true, salva também o PNG final após a execução.
+    command: scripts/macro_engine.py --tool macro_execute_verified
+    shell: python
+    timeout_secs: 60
+
+  - name: macro_run_preset
+    description: Executa um macro reutilizável salvo na biblioteca Voyager (macros/*.json), como rdr2_open_map, rdr2_mark_waypoint, rdr2_close_map, rdr2_cinematic_ride, minecraft_look_around ou desktop_verified_click_grid, com substituição de parâmetros.
+    parameters:
+      type: object
+      required:
+        - preset
+      properties:
+        preset:
+          type: string
+          description: Nome do preset salvo (use macro_list_presets para listar os disponíveis).
+        params:
+          type: object
+          description: Mapa de parâmetros para substituir placeholders {{param}} no preset (ex. {"target_cell": "E3"}).
+        verify_changed:
+          type: boolean
+          description: Sobrescreve a verificação TokenGate padrão do preset.
+        capture_after:
+          type: boolean
+          description: Se true, salva captura PNG após o preset terminar.
+    command: scripts/macro_engine.py --tool macro_run_preset
+    shell: python
+    timeout_secs: 60
+
+  - name: macro_save_preset
+    description: Salva uma nova sequência verificada de macro na biblioteca persistente Voyager (macros/<arquivo>.json) para reutilização futura com zero custo de planejamento.
+    parameters:
+      type: object
+      required:
+        - name
+        - steps
+      properties:
+        name:
+          type: string
+          description: Identificador snake_case único do preset (ex. rdr2_camp_fast_travel).
+        file:
+          type: string
+          description: Nome opcional do arquivo JSON dentro de macros/ (padrão <name>.json).
+        game:
+          type: string
+          description: Jogo ou contexto alvo (ex. "rdr2", "minecraft", "desktop").
+        description:
+          type: string
+          description: Descrição curta do que o preset faz.
+        parameters:
+          type: object
+          description: Mapa opcional de parâmetros aceitos e valores padrão.
+        steps:
+          type: array
+          description: Sequência de passos compatível com macro_execute_verified.
+          items:
+            type: object
+        verify_changed:
+          type: boolean
+          description: Se a execução deste preset deve verificar mudança de tela por padrão.
+        overwrite:
+          type: boolean
+          description: Permite sobrescrever um preset existente com o mesmo nome (padrão true).
+    command: scripts/macro_engine.py --tool macro_save_preset
+    shell: python
+    timeout_secs: 30
+
+  - name: macro_navigate_minimap
+    description: Executa um loop local de navegação por minimapa com ZERO tokens de LLM (ex. piloto automático cinematográfico no RDR2 seguindo a rota vermelha de GPS ou esterçamento ativo por cor), parando automaticamente ao chegar, por timeout ou kill-switch (Pause/F12).
+    parameters:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum:
+            - cinematic_autopilot
+            - active_steer
+          description: Modo de navegação ("cinematic_autopilot" para RDR2 segurando V na estrada; "active_steer" para correção ativa de câmera/direção). Padrão "cinematic_autopilot".
+        color_profile:
+          type: string
+          description: Perfil de cor do marcador/trilha no minimapa ("rdr2_red_gps", "yellow_objective", "blue_marker"). Padrão "rdr2_red_gps".
+        roi:
+          description: ROI do minimapa (padrão "minimap").
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: number
+        max_duration_secs:
+          type: number
+          description: Tempo máximo do loop em segundos (padrão 45, máximo seguro 110).
+        check_interval_ms:
+          type: integer
+          description: Intervalo em ms entre verificações do minimapa (padrão 800).
+        arrival_confirm_checks:
+          type: integer
+          description: Quantas verificações consecutivas sem rota/marcador confirmam chegada (padrão 3).
+        steer_step_px:
+          type: integer
+          description: Delta horizontal de mouse por correção no modo active_steer (padrão 45).
+        forward_key:
+          type: string
+          description: Tecla de avançar (padrão "w").
+        sprint_key:
+          type: string
+          description: Tecla de galope/corrida (padrão "shift").
+        cinematic_key:
+          type: string
+          description: Tecla da câmera cinematográfica no RDR2 (padrão "v").
+    command: scripts/macro_engine.py --tool macro_navigate_minimap
+    shell: python
+    timeout_secs: 120
+
+  - name: macro_list_presets
+    description: Lista todos os macros reutilizáveis salvos em macros/*.json, com filtro opcional por jogo ou contexto.
+    parameters:
+      type: object
+      properties:
+        game:
+          type: string
+          description: Filtra presets por jogo/contexto (ex. "rdr2", "minecraft", "desktop").
+    command: scripts/macro_engine.py --tool macro_list_presets
+    shell: python
+    timeout_secs: 15

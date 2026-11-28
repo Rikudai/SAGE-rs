@@ -8,10 +8,17 @@ use sage_core::{paths, Config};
 enum Tab {
     Geral,
     Voz,
+    Volume,
     Modelos,
     Cerebro,
     Personalidade,
     Slime,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum HotkeyTarget {
+    Listen,
+    Panel,
 }
 
 pub struct SettingsPage {
@@ -31,6 +38,7 @@ pub struct SettingsPage {
     persona_saved: Vec<String>,
     persona_sel: usize,
     persona_dirty: Option<f64>,
+    recording: Option<HotkeyTarget>,
 }
 
 impl SettingsPage {
@@ -45,13 +53,23 @@ impl SettingsPage {
             persona_saved: Vec::new(),
             persona_sel: 0,
             persona_dirty: None,
-            tab: Tab::Geral, msg: String::new(), show_keys: false, new_provider: String::new() }
+            tab: Tab::Geral,
+            msg: String::new(),
+            show_keys: false,
+            new_provider: String::new(),
+            recording: None,
+        }
     }
 
     /// Chamado ao entrar na página: "Desfazer" volta para o que estava agora.
     pub fn opened(&mut self) {
         self.baseline = self.applied.clone();
         self.msg.clear();
+        self.recording = None;
+    }
+
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.recording.is_some()
     }
 
     /// Desenha a página; devolve a config nova assim que uma mudança deve valer
@@ -68,6 +86,7 @@ impl SettingsPage {
             &[
                 (Tab::Geral, "Geral"),
                 (Tab::Voz, "Voz"),
+                (Tab::Volume, "Volume"),
                 (Tab::Modelos, "Modelos e chaves"),
                 (Tab::Cerebro, "Cérebro"),
                 (Tab::Personalidade, "Personalidade"),
@@ -78,6 +97,7 @@ impl SettingsPage {
         let (title, desc) = match self.tab {
             Tab::Geral => ("Geral", "Seu nome, atalhos globais e o que o S.A.G.E. pode fazer no PC."),
             Tab::Voz => ("Voz", "Como ele fala (Fish Audio, com Edge TTS de reserva) e como ele ouve você."),
+            Tab::Volume => ("Volume", "Controle o volume principal, da voz e dos efeitos sonoros, ou desligue cada canal."),
             Tab::Modelos => ("Modelos e chaves", "Chaves de API e modelos por papel. As chaves ficam só neste PC."),
             Tab::Cerebro => ("Cérebro", "O lead planeja e workers mais baratos executam. Ajuste perfil e limites."),
             Tab::Personalidade => (
@@ -100,6 +120,7 @@ impl SettingsPage {
                     match self.tab {
                         Tab::Geral => self.geral(ui),
                         Tab::Voz => self.voz(ui),
+                        Tab::Volume => self.volume(ui),
                         Tab::Modelos => self.modelos(ui),
                         Tab::Cerebro => self.cerebro(ui),
                         Tab::Personalidade => {}
@@ -134,7 +155,7 @@ impl SettingsPage {
         }
         // Digitando: reinicia a espera a cada tecla.
         if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. }))) {
-            if self.dirty_since.is_some() {
+            if self.dirty_since.is_some() && self.dirty_since.map_or(false, |t| now - t < 5.0) {
                 self.dirty_since = Some(now);
             }
         }
@@ -245,24 +266,105 @@ impl SettingsPage {
     }
 
     fn geral(&mut self, ui: &mut egui::Ui) {
-        let d = &mut self.draft;
-        let mut name = d.user_name.clone().unwrap_or_default();
+        let mut name = self.draft.user_name.clone().unwrap_or_default();
         field_label(ui, "Seu nome");
         if ui.text_edit_singleline(&mut name).changed() {
-            d.user_name = Some(name).filter(|n| !n.trim().is_empty());
+            self.draft.user_name = Some(name).filter(|n| !n.trim().is_empty());
         }
         ui.end_row();
-        check(ui, "Ações no PC (ferramentas)", &mut d.enable_actions);
-        check(ui, "PowerShell liberado", &mut d.enable_shell_tools);
-        check(ui, "Acesso total ao PC (sem pedir aprovação)", &mut d.full_access);
-        combo(ui, "Atualizar ao abrir (auto, check, off)", &mut d.update_on_start, &["auto", "check", "off"]);
+        check(ui, "Ações no PC (ferramentas)", &mut self.draft.enable_actions);
+        check(ui, "PowerShell liberado", &mut self.draft.enable_shell_tools);
+        check(ui, "Acesso total ao PC (sem pedir aprovação)", &mut self.draft.full_access);
+        combo(ui, "Atualizar ao abrir (auto, check, off)", &mut self.draft.update_on_start, &["auto", "check", "off"]);
         field_label(ui, "Atalho: segurar para falar");
-        ui.text_edit_singleline(&mut d.hotkey_listen);
+        self.hotkey_field(ui, HotkeyTarget::Listen, "ctrl+shift+space");
         ui.end_row();
         field_label(ui, "Atalho: abrir o chat");
-        ui.text_edit_singleline(&mut d.hotkey_panel);
+        self.hotkey_field(ui, HotkeyTarget::Panel, "alt+j");
         ui.end_row();
-        check(ui, "Sons de evento", &mut d.enable_sfx);
+        check(ui, "Sons de evento", &mut self.draft.enable_sfx);
+    }
+
+    fn hotkey_field(&mut self, ui: &mut egui::Ui, target: HotkeyTarget, default: &str) {
+        if self.recording == Some(target) {
+            ui.ctx().request_repaint();
+            let events = ui.input(|i| i.events.clone());
+            for event in events {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = event {
+                    if key == egui::Key::Escape {
+                        self.recording = None;
+                        self.msg = "Gravação de atalho cancelada.".into();
+                        break;
+                    }
+                    if let Some(spec) = crate::hotkeys::from_egui_key(modifiers, key) {
+                        if crate::hotkeys::parse(&spec).is_some() {
+                            match target {
+                                HotkeyTarget::Listen => self.draft.hotkey_listen = spec.clone(),
+                                HotkeyTarget::Panel => self.draft.hotkey_panel = spec.clone(),
+                            }
+                            self.recording = None;
+                            self.msg = format!("Atalho gravado: {spec}");
+                            let now = ui.input(|i| i.time);
+                            self.dirty_since = Some(now - 10.0);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let p = theme::palette(ui);
+        let (spec_str, is_default) = match target {
+            HotkeyTarget::Listen => (self.draft.hotkey_listen.clone(), self.draft.hotkey_listen == default),
+            HotkeyTarget::Panel => (self.draft.hotkey_panel.clone(), self.draft.hotkey_panel == default),
+        };
+        let parts = crate::hotkeys::display_parts(&spec_str);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if parts.is_empty() {
+                    ui.label(theme::muted(ui, "(nenhum)"));
+                } else {
+                    for part in &parts {
+                        egui::Frame::new()
+                            .fill(p.surface_hi)
+                            .stroke(egui::Stroke::new(1.0, p.border_strong))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.label(theme::bold(part).size(12.5).color(p.text));
+                            });
+                    }
+                }
+            });
+
+            if self.recording == Some(target) {
+                if theme::button(ui, theme::Kind::Danger, "Pressione as teclas… (Esc cancela)").clicked() {
+                    self.recording = None;
+                    self.msg = "Gravação de atalho cancelada.".into();
+                }
+            } else if theme::button(ui, theme::Kind::Secondary, "Gravar atalho").clicked() {
+                self.recording = Some(target);
+            }
+
+            if ui
+                .add_enabled_ui(!is_default, |ui| theme::button(ui, theme::Kind::Ghost, "Padrão"))
+                .inner
+                .clicked()
+            {
+                match target {
+                    HotkeyTarget::Listen => self.draft.hotkey_listen = default.to_string(),
+                    HotkeyTarget::Panel => self.draft.hotkey_panel = default.to_string(),
+                }
+                self.recording = None;
+                self.msg = format!("Atalho restaurado para o padrão: {default}");
+                let now = ui.input(|i| i.time);
+                self.dirty_since = Some(now - 10.0);
+            }
+        });
     }
 
     fn voz(&mut self, ui: &mut egui::Ui) {
@@ -278,6 +380,9 @@ impl SettingsPage {
         text(ui, "Edge TTS: voz", &mut d.voice_name);
         text(ui, "Edge TTS: velocidade", &mut d.voice_rate);
         text(ui, "Edge TTS: tom", &mut d.voice_pitch);
+        field_label(ui, "Volume dos efeitos");
+        ui.add(egui::Slider::new(&mut d.effects_volume, 0.0..=1.0).text("volume"));
+        ui.end_row();
         let before = d.voice_profile.clone();
         combo(ui, "Perfil de voz", &mut d.voice_profile, &["rimuru", "sabio", "classica"]);
         if d.voice_profile != before {
@@ -291,6 +396,17 @@ impl SettingsPage {
         }
         ui.end_row();
         list(ui, "Modelos de transcrição", &mut d.transcribe_models);
+    }
+
+    fn volume(&mut self, ui: &mut egui::Ui) {
+        let d = &mut self.draft;
+        volume_slider(ui, "Volume principal", &mut d.master_volume, true);
+        check(ui, "Voz ligada", &mut d.voice_enabled);
+        let voice_on = d.voice_enabled;
+        volume_slider(ui, "Volume da voz", &mut d.tts_volume, voice_on);
+        check(ui, "Efeitos sonoros ligados", &mut d.enable_sfx);
+        let sfx_on = d.enable_sfx;
+        volume_slider(ui, "Volume dos efeitos", &mut d.effects_volume, sfx_on);
     }
 
     fn modelos(&mut self, ui: &mut egui::Ui) {
@@ -455,6 +571,21 @@ fn slider(ui: &mut egui::Ui, label: &str, v: &mut Option<f32>, range: std::ops::
     field_label(ui, label);
     if ui.add(egui::Slider::new(&mut x, range)).changed() {
         *v = Some(x);
+    }
+    ui.end_row();
+}
+
+fn volume_slider(ui: &mut egui::Ui, label: &str, v: &mut f32, enabled: bool) {
+    field_label(ui, label);
+    let mut pct = (v.clamp(0.0, 1.0) * 100.0).round();
+    let resp = ui.add_enabled(
+        enabled,
+        egui::Slider::new(&mut pct, 0.0..=100.0)
+            .step_by(1.0)
+            .suffix("%"),
+    );
+    if resp.changed() {
+        *v = (pct / 100.0).clamp(0.0, 1.0);
     }
     ui.end_row();
 }

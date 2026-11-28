@@ -5,7 +5,7 @@ use crate::runtime::Runtime;
 use crate::settings::SettingsPage;
 use crate::theme::{self, Palette};
 use crate::tray::{Tray, TrayAction};
-use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
+use egui::{Align, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Stroke};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use sage_core::events::{AppStatus, Command};
 use sage_core::{Config, SageEvent, WorkerStatus};
@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Chat,
+    Modules,
     Runs,
     Usage,
     Settings,
@@ -25,6 +26,8 @@ struct ChatLine {
     from_user: bool,
     text: String,
     when: String,
+    images: Vec<egui::TextureHandle>,
+    reply_preview: Option<String>,
 }
 
 /// Uma tarefa orquestrada no painel lateral (acordeão com os workers dentro).
@@ -80,6 +83,7 @@ pub struct SageApp {
     pet: sage_avatar::PetView,
     pet_visible: bool,
     settings: SettingsPage,
+    modules_page: crate::modules_page::ModulesPage,
     usage: crate::usage::UsagePage,
     tray: Option<Tray>,
     hotkeys: Option<Hotkeys>,
@@ -91,6 +95,10 @@ pub struct SageApp {
     /// Hora (relógio do egui) em que o usuário pediu para sair; o app fecha quando o
     /// slime termina o `teleport_out` (ou depois de 2 s).
     quit_at: Option<f64>,
+    /// Mensagem copiada e o instante da cópia (para mostrar Check verde por 1.8s).
+    copied_msg: Option<(usize, std::time::Instant)>,
+    /// Mensagem sendo respondida no composer.
+    reply_to: Option<String>,
 }
 
 impl SageApp {
@@ -130,6 +138,7 @@ impl SageApp {
         let greeting = sage_core::persona::welcome(hour);
         let mut app = Self {
             settings: SettingsPage::new(&snapshot),
+            modules_page: crate::modules_page::ModulesPage::new(),
             usage: crate::usage::UsagePage::new(),
             pet_visible: snapshot.enable_desktop_pet,
             cfg,
@@ -157,6 +166,8 @@ impl SageApp {
             show_brain: true,
             logo: load_logo(&cc.egui_ctx),
             quit_at: None,
+            copied_msg: None,
+            reply_to: None,
             rt,
         };
         app.push(false, greeting.clone());
@@ -172,7 +183,7 @@ impl SageApp {
 
     fn push(&mut self, from_user: bool, text: String) {
         let when = chrono::Local::now().format("%H:%M").to_string();
-        self.chat.push(ChatLine { from_user, text, when });
+        self.chat.push(ChatLine { from_user, text, when, images: Vec::new(), reply_preview: None });
     }
 
     fn drain_events(&mut self) {
@@ -290,22 +301,25 @@ impl SageApp {
 
     fn poll_os(&mut self, ctx: &egui::Context) {
         if let Some(hk) = &self.hotkeys {
-            for a in hk.poll() {
-                match a {
-                    HotkeyAction::TalkDown => {
-                        self.mic_held = true;
-                        self.mic_from_button = false;
-                        self.rt.ptt_down();
-                    }
-                    HotkeyAction::TalkUp => {
-                        self.mic_held = false;
-                        self.rt.ptt_up();
-                    }
-                    HotkeyAction::TogglePanel => {
-                        self.hidden = !self.hidden;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hidden));
-                        if !self.hidden {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            let actions = hk.poll();
+            if !self.settings.is_recording_hotkey() {
+                for a in actions {
+                    match a {
+                        HotkeyAction::TalkDown => {
+                            self.mic_held = true;
+                            self.mic_from_button = false;
+                            self.rt.ptt_down();
+                        }
+                        HotkeyAction::TalkUp => {
+                            self.mic_held = false;
+                            self.rt.ptt_up();
+                        }
+                        HotkeyAction::TogglePanel => {
+                            self.hidden = !self.hidden;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!self.hidden));
+                            if !self.hidden {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            }
                         }
                     }
                 }
@@ -342,23 +356,73 @@ impl SageApp {
             return;
         }
         self.input.clear();
-        let images: Vec<String> = self.attachments.drain(..).map(|(p, _)| p.display().to_string()).collect();
-        let shown = match images.len() {
-            0 => text.clone(),
-            1 => format!("{text}
+        let images_paths: Vec<String> = self.attachments.iter().map(|(p, _)| p.display().to_string()).collect();
+        let tex_handles: Vec<egui::TextureHandle> = self.attachments.drain(..).map(|(_, t)| t).collect();
 
-_🖼 1 imagem anexada_").trim().to_string(),
-            n => format!("{text}
-
-_🖼 {n} imagens anexadas_").trim().to_string(),
+        let reply_cite = self.reply_to.take();
+        let send_text = if let Some(ref r) = reply_cite {
+            let snippet = truncate(&r.replace('\n', " "), 100);
+            format!("> Em resposta a: \"{snippet}\"\n\n{text}")
+        } else {
+            text.clone()
         };
-        self.push(true, shown);
-        self.rt.ask_with_images(text, false, images);
+
+        let when = chrono::Local::now().format("%H:%M").to_string();
+        self.chat.push(ChatLine {
+            from_user: true,
+            text,
+            when,
+            images: tex_handles,
+            reply_preview: reply_cite,
+        });
+
+        self.rt.ask_with_images(send_text, false, images_paths);
     }
 
-    /// Ctrl+V com imagem na área de transferência: salva em `data/attachments` e mostra a
-    /// miniatura acima da caixa de texto até o envio.
+    fn save_and_attach_image(&mut self, ctx: &egui::Context, buf: image::RgbaImage, color_img: egui::ColorImage) -> bool {
+        let dir = sage_core::paths::data().join("attachments");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("colado-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")));
+        match buf.save(&path) {
+            Ok(()) => {
+                let tex = ctx.load_texture(path.display().to_string(), color_img, egui::TextureOptions::LINEAR);
+                self.attachments.push((path, tex));
+                if self.attachments.len() > 4 {
+                    self.attachments.remove(0);
+                }
+                true
+            }
+            Err(e) => {
+                self.notices.push((format!("Não consegui salvar a imagem: {e}"), std::time::Instant::now()));
+                false
+            }
+        }
+    }
+
+    /// Cola imagem da área de transferência com fallback no Windows usando `arboard`.
+    pub fn paste_clipboard_image(&mut self, ctx: &egui::Context) -> bool {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            return false;
+        };
+        let Ok(img_data) = clipboard.get_image() else {
+            return false;
+        };
+        let w = img_data.width;
+        let h = img_data.height;
+        let bytes = img_data.bytes.into_owned();
+        let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes.clone()) else {
+            return false;
+        };
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &bytes);
+        self.save_and_attach_image(ctx, buf, color_img)
+    }
+
+    /// Ctrl+V com imagem na área de transferência ou arquivos soltos: salva em `data/attachments`
+    /// e mostra a miniatura acima da caixa de texto até o envio.
     fn take_pasted_images(&mut self, ctx: &egui::Context) {
+        let mut got_image = false;
+
+        // 1. egui::Event::PasteImage se o backend do egui tiver fornecido
         let pasted: Vec<Arc<egui::ColorImage>> = ctx.input(|i| {
             i.events
                 .iter()
@@ -368,19 +432,60 @@ _🖼 {n} imagens anexadas_").trim().to_string(),
         for img in pasted {
             let [w, h] = img.size;
             let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-            let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, rgba) else { continue };
-            let dir = sage_core::paths::data().join("attachments");
-            let _ = std::fs::create_dir_all(&dir);
-            let path = dir.join(format!("colado-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")));
-            match buf.save(&path) {
-                Ok(()) => {
-                    let tex = ctx.load_texture(path.display().to_string(), (*img).clone(), egui::TextureOptions::LINEAR);
-                    self.attachments.push((path, tex));
-                    if self.attachments.len() > 4 {
-                        self.attachments.remove(0);
+            if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, rgba) {
+                if self.save_and_attach_image(ctx, buf, (*img).clone()) {
+                    got_image = true;
+                }
+            }
+        }
+
+        // 2. Fallback Ctrl+V com arboard se não veio PasteImage (Windows / eframe fallback)
+        let ctrl_v = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V));
+        if !got_image && ctrl_v {
+            if self.paste_clipboard_image(ctx) {
+                got_image = true;
+            }
+        }
+
+        // 3. Arrastar e soltar arquivos de imagem (.png, .jpg, .jpeg, .webp, .bmp)
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            let is_img_ext = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp");
+            if is_img_ext && path.exists() {
+                match std::fs::read(path) {
+                    Ok(bytes) => match image::load_from_memory(&bytes) {
+                        Ok(dyn_img) => {
+                            let rgba = dyn_img.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba.clone().into_raw());
+                            self.save_and_attach_image(ctx, rgba, color_img);
+                        }
+                        Err(e) => {
+                            let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                            self.notices.push((
+                                format!("Formato de '{fname}' incompatível ({e})."),
+                                std::time::Instant::now(),
+                            ));
+                        }
+                    },
+                    Err(e) => {
+                        self.notices.push((format!("Erro ao ler arquivo: {e}"), std::time::Instant::now()));
                     }
                 }
-                Err(e) => self.notices.push((format!("Não consegui salvar a imagem colada: {e}"), std::time::Instant::now())),
+            } else if let Ok(bytes) = file.bytes() {
+                match image::load_from_memory(&bytes) {
+                    Ok(dyn_img) => {
+                        let rgba = dyn_img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba.clone().into_raw());
+                        self.save_and_attach_image(ctx, rgba, color_img);
+                    }
+                    Err(e) => {
+                        self.notices.push((format!("Formato de imagem incompatível ({e})."), std::time::Instant::now()));
+                    }
+                }
             }
         }
     }
@@ -413,7 +518,13 @@ _🖼 {n} imagens anexadas_").trim().to_string(),
                         ui,
                         "pages",
                         &mut self.page,
-                        &[(Page::Chat, "Conversa"), (Page::Runs, "Execuções"), (Page::Usage, "Uso"), (Page::Settings, "Configurações")],
+                        &[
+                            (Page::Chat, "Conversa"),
+                            (Page::Modules, "Módulos"),
+                            (Page::Runs, "Execuções"),
+                            (Page::Usage, "Uso"),
+                            (Page::Settings, "Configurações"),
+                        ],
                     );
                     if changed && self.page == Page::Settings {
                         self.settings.opened();
@@ -504,7 +615,40 @@ _🖼 {n} imagens anexadas_").trim().to_string(),
                     .inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 11 })
                     .show(ui, |ui| {
                         ui.set_max_width(max);
-                        CommonMarkViewer::new().show(ui, &mut self.md, &text);
+                        if let Some(r) = &self.chat[i].reply_preview {
+                            let snippet = truncate(&r.replace('\n', " "), 70);
+                            egui::Frame::new()
+                                .fill(theme::mix(p.user_bubble, Color32::BLACK, 0.12))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (br, _) = ui.allocate_exact_size(egui::vec2(2.5, 16.0), egui::Sense::hover());
+                                        ui.painter().rect_filled(br, CornerRadius::same(1), p.accent);
+                                        ui.add_space(3.0);
+                                        ui.label(RichText::new(format!("\"{}\"", snippet)).size(11.5).color(theme::mix(p.text, p.muted, 0.3)));
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                        if !text.is_empty() {
+                            CommonMarkViewer::new().show(ui, &mut self.md, &text);
+                        }
+                        if !self.chat[i].images.is_empty() {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                for tex in &self.chat[i].images {
+                                    let size = tex.size_vec2();
+                                    let scale = (90.0 / size.y.max(1.0)).min(140.0 / size.x.max(1.0));
+                                    let s = size * scale;
+                                    let (r, _) = ui.allocate_exact_size(s, egui::Sense::hover());
+                                    ui.painter().rect_filled(r, CornerRadius::same(8), p.surface);
+                                    egui::Image::new(tex).fit_to_exact_size(s).corner_radius(8).paint_at(ui, r);
+                                    ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                                }
+                            });
+                        }
                     });
                 ui.add_space(-4.0);
                 ui.label(RichText::new(format!("Você · {when}")).size(11.5).color(p.subtle));
@@ -520,18 +664,49 @@ _🖼 {n} imagens anexadas_").trim().to_string(),
                         ui.label(theme::bold("S.A.G.E.").size(13.0).color(p.text));
                         ui.label(RichText::new(when).size(11.5).color(p.subtle));
                     });
-                    egui::Frame::new()
+
+                    let card_id = egui::Id::unique(("sage_bubble", i));
+                    let card_hovered = ui.ctx().memory(|m| m.data.get_temp::<bool>(card_id).unwrap_or(false));
+                    let border_col = if card_hovered { p.border_strong } else { p.border };
+
+                    let card_resp = egui::Frame::new()
                         .fill(p.raised)
-                        .stroke(Stroke::new(1.0, p.border))
+                        .stroke(Stroke::new(1.0, border_col))
                         .corner_radius(CornerRadius { nw: 6, ne: 18, sw: 18, se: 18 })
-                        .inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 11 })
+                        .inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 12 })
                         .shadow(theme::soft_shadow(&p))
                         .show(ui, |ui| {
                             ui.set_max_width(max);
                             CommonMarkViewer::new().show(ui, &mut self.md, &text);
                         });
+
+                    let rect = card_resp.response.rect;
+                    let is_hovered = card_resp.response.hovered();
+                    ui.ctx().memory_mut(|m| m.data.insert_temp(card_id, is_hovered));
+
+                    // Barrinha tátil acoplada na borda inferior direita do balão
+                    let is_copied = self.copied_msg.as_ref().map_or(false, |(idx, t)| *idx == i && t.elapsed().as_secs_f32() < 1.8);
+                    let copy_icon = if is_copied { theme::Icon::Check } else { theme::Icon::Copy };
+                    let copy_tip = if is_copied { "Copiado!" } else { "Copiar mensagem" };
+
+                    let copy_rect = Rect::from_min_size(Pos2::new(rect.right() - 58.0, rect.bottom() - 13.0), egui::vec2(26.0, 26.0));
+                    let reply_rect = Rect::from_min_size(Pos2::new(rect.right() - 28.0, rect.bottom() - 13.0), egui::vec2(26.0, 26.0));
+
+                    let mut copy_ui = ui.new_child(egui::UiBuilder::new().max_rect(copy_rect));
+                    if theme::mini_icon_button(&mut copy_ui, copy_icon, copy_tip, is_copied).clicked() {
+                        ui.ctx().copy_text(text.clone());
+                        self.copied_msg = Some((i, std::time::Instant::now()));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(1800));
+                    }
+
+                    let mut reply_ui = ui.new_child(egui::UiBuilder::new().max_rect(reply_rect));
+                    if theme::mini_icon_button(&mut reply_ui, theme::Icon::Reply, "Responder esta mensagem", false).clicked() {
+                        self.reply_to = Some(text.clone());
+                        ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new("composer-input")));
+                    }
                 });
             });
+            ui.add_space(4.0);
         }
     }
 
@@ -619,28 +794,70 @@ _🖼 {n} imagens anexadas_").trim().to_string(),
             });
             ui.add_space(8.0);
         }
+
+        // Citação quando o usuário clicou em "Responder" numa mensagem do S.A.G.E.
+        if let Some(reply_text) = &self.reply_to {
+            let snippet = truncate(&reply_text.replace('\n', " "), 80);
+            let mut cancel_reply = false;
+            egui::Frame::new()
+                .fill(p.surface_hi)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(theme::RADIUS))
+                .inner_margin(Margin { left: 10, right: 10, top: 6, bottom: 6 })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (br, _) = ui.allocate_exact_size(egui::vec2(3.0, 24.0), egui::Sense::hover());
+                        ui.painter().rect_filled(br, CornerRadius::same(2), p.accent);
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(RichText::new("Respondendo ao S.A.G.E.").size(11.5).family(theme::bold_family()).color(p.accent));
+                            ui.label(RichText::new(format!("\"{snippet}\"")).size(12.5).color(p.muted));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::mini_icon_button(ui, theme::Icon::Close, "Cancelar resposta", false).clicked() {
+                                cancel_reply = true;
+                            }
+                        });
+                    });
+                });
+            if cancel_reply {
+                self.reply_to = None;
+            }
+            ui.add_space(6.0);
+        }
+
+        // Pré-visualização de anexos com miniaturas arredondadas, borda e botão × tátil
         if !self.attachments.is_empty() {
             let mut remove: Option<usize> = None;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 10.0;
                 for (i, (_, tex)) in self.attachments.iter().enumerate() {
                     let size = tex.size_vec2();
-                    let scale = (64.0 / size.y.max(1.0)).min(120.0 / size.x.max(1.0));
-                    let r = ui
-                        .add(egui::Image::new(tex).fit_to_exact_size(size * scale).corner_radius(8).sense(egui::Sense::click()))
-                        .on_hover_text("Clique para tirar esta imagem");
-                    if r.clicked() {
+                    let scale = (64.0 / size.y.max(1.0)).min(100.0 / size.x.max(1.0));
+                    let s = size * scale;
+                    let (card_rect, _) = ui.allocate_exact_size(s + egui::vec2(6.0, 6.0), egui::Sense::hover());
+                    ui.painter().rect_filled(card_rect, CornerRadius::same(10), p.surface_hi);
+                    ui.painter().rect_stroke(card_rect, CornerRadius::same(10), Stroke::new(1.0, p.border_strong), egui::StrokeKind::Inside);
+                    let img_rect = Rect::from_center_size(card_rect.center(), s);
+                    egui::Image::new(tex).fit_to_exact_size(s).corner_radius(8).paint_at(ui, img_rect);
+
+                    // Botão × tátil no canto superior direito
+                    let close_rect = Rect::from_center_size(card_rect.right_top() + egui::vec2(-4.0, 4.0), egui::vec2(20.0, 20.0));
+                    let mut close_ui = ui.new_child(egui::UiBuilder::new().max_rect(close_rect));
+                    if theme::mini_icon_button(&mut close_ui, theme::Icon::Close, "Remover imagem", false).clicked() {
                         remove = Some(i);
                     }
                 }
-                ui.label(RichText::new("Imagem anexada; Enter envia").size(12.5).color(p.muted));
+                ui.label(RichText::new("Imagem anexada · Enter envia").size(12.5).color(p.muted));
             });
             if let Some(i) = remove {
                 self.attachments.remove(i);
             }
             ui.add_space(6.0);
         }
-        let input_id = egui::Id::unique("composer-input");
+
+        let input_id = egui::Id::new("composer-input");
         let focus = ui.ctx().memory(|m| m.focused()) == Some(input_id);
         let f = ui.ctx().animate_bool_with_time(input_id.with("focus"), focus, 0.15);
         let ring = theme::mix(p.border, p.accent, f);
@@ -674,6 +891,15 @@ _🖼 {n} imagens anexadas_").trim().to_string(),
                     if mic.is_pointer_button_down_on() {
                         self.mic_from_button = true;
                     }
+
+                    // Botão para colar imagem da área de transferência com 1 clique
+                    let img_btn = theme::icon_button(ui, theme::Kind::Ghost, theme::Icon::Image, "Colar imagem da área de transferência (Ctrl+V)", 38.0);
+                    if img_btn.clicked() {
+                        if !self.paste_clipboard_image(ui.ctx()) {
+                            self.notices.push(("Nenhuma imagem encontrada na área de transferência.".into(), std::time::Instant::now()));
+                        }
+                    }
+
                     let send_w = 46.0;
                     let hint = if self.mic_held { "Ouvindo… solte o botão para enviar" } else { "Mensagem para o S.A.G.E. (Ctrl+V cola imagens)" };
                     let edit = egui::TextEdit::multiline(&mut self.input)
@@ -1010,6 +1236,26 @@ impl eframe::App for SageApp {
         }
         match self.page {
             Page::Chat => self.chat_page(ui),
+            Page::Modules => {
+                let registry = self.rt.modules.clone();
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 28, right: 28, top: 22, bottom: 16 }))
+                    .show(ui, |ui| {
+                        if let Some(act) = self.modules_page.ui(ui, &registry) {
+                            match act {
+                                crate::modules_page::ModulePageAction::Reload => {
+                                    let n = self.rt.reload_modules();
+                                    self.notices.push((format!("{n} módulos recarregados."), std::time::Instant::now()));
+                                }
+                                crate::modules_page::ModulePageAction::Build { goal, native } => {
+                                    self.rt.build_module(goal, native);
+                                    self.page = Page::Chat;
+                                    self.show_brain = true;
+                                }
+                            }
+                        }
+                    });
+            }
             Page::Runs => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 28, right: 28, top: 22, bottom: 16 }))
@@ -1039,48 +1285,54 @@ const TOAST_SECS: f32 = 6.0;
 
 impl SageApp {
     /// Avisos flutuantes no canto, por cima de tudo, sem empurrar o chat: somem sozinhos
-    /// em alguns segundos e um clique fecha na hora.
+    /// em alguns segundos, fade suave e botão × explícito para fechar na hora.
     fn toasts(&mut self, ctx: &egui::Context, p: &Palette) {
         self.notices.retain(|(_, at)| at.elapsed().as_secs_f32() < TOAST_SECS);
         if self.notices.is_empty() {
             return;
         }
         let mut close: Option<usize> = None;
-        egui::Area::new(egui::Id::unique("toasts"))
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 64.0))
+        egui::Area::new(egui::Id::new("toasts-floating"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20.0, 58.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
                 for (i, (text, at)) in self.notices.iter().enumerate() {
-                    let left = TOAST_SECS - at.elapsed().as_secs_f32();
-                    let alpha = left.clamp(0.0, 0.6) / 0.6;
+                    let elapsed = at.elapsed().as_secs_f32();
+                    let left = TOAST_SECS - elapsed;
+                    let alpha = if elapsed < 0.25 {
+                        (elapsed / 0.25).clamp(0.0, 1.0)
+                    } else if left < 0.8 {
+                        (left / 0.8).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
                     ui.set_opacity(alpha);
-                    let r = egui::Frame::new()
+                    egui::Frame::new()
                         .fill(p.raised)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(CornerRadius::same(theme::RADIUS_LG))
-                        .inner_margin(Margin::symmetric(12, 8))
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+                        .inner_margin(Margin { left: 14, right: 10, top: 10, bottom: 10 })
                         .shadow(theme::soft_shadow(p))
                         .show(ui, |ui| {
-                            ui.set_max_width(320.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.set_max_width(340.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 theme::badge(ui, p.accent, "Aviso");
                                 ui.label(RichText::new(text).size(13.0).color(p.text));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::mini_icon_button(ui, theme::Icon::Close, "Fechar aviso", false).clicked() {
+                                        close = Some(i);
+                                    }
+                                });
                             });
-                        })
-                        .response
-                        .interact(egui::Sense::click())
-                        .on_hover_text("Clique para fechar");
-                    if r.clicked() {
-                        close = Some(i);
-                    }
-                    ui.add_space(6.0);
+                        });
                 }
             });
         if let Some(i) = close {
             self.notices.remove(i);
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 }
 

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod hotkeys;
+mod modules_page;
 mod runtime;
 mod settings;
 mod theme;

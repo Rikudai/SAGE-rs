@@ -12,6 +12,8 @@ pub const MAX_COOLDOWN_SECS: u64 = 24 * 3600;
 #[derive(Default)]
 pub struct Cooldowns {
     map: Mutex<HashMap<String, Instant>>,
+    /// Contagem de falhas consecutivas de saturação (503/high demand) por chave, para backoff exponencial.
+    strikes: Mutex<HashMap<String, u32>>,
 }
 
 impl Cooldowns {
@@ -26,6 +28,22 @@ impl Cooldowns {
         if let Ok(mut m) = self.map.lock() {
             m.insert(key.to_string(), until);
         }
+    }
+
+    /// Registra saturação (ex.: HTTP 503 do Google Gemini) com backoff exponencial limitado a `max_secs`.
+    /// Retorna os segundos aplicados (ex.: 300s -> 600s -> 900s).
+    pub fn set_saturation(&self, key: &str, base_secs: u64, max_secs: u64) -> u64 {
+        let strike = if let Ok(mut s) = self.strikes.lock() {
+            let e = s.entry(key.to_string()).or_insert(0);
+            *e = e.saturating_add(1).min(4);
+            *e
+        } else {
+            1
+        };
+        let mult = 1u64 << (strike.saturating_sub(1));
+        let secs = base_secs.saturating_mul(mult).min(max_secs).min(MAX_COOLDOWN_SECS);
+        self.set(key, Some(secs));
+        secs
     }
 
     /// Segundos que faltam, ou None se liberado.
@@ -47,6 +65,9 @@ impl Cooldowns {
     pub fn clear(&self, key: &str) {
         if let Ok(mut m) = self.map.lock() {
             m.remove(key);
+        }
+        if let Ok(mut s) = self.strikes.lock() {
+            s.remove(key);
         }
     }
 }

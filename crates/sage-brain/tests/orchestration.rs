@@ -295,11 +295,12 @@ async fn full_run_with_api_and_cli_workers_writes_a_report() {
 
     {
         let tasks = h.agent.tasks.lock().unwrap();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].mode, AgentMode::ReadOnly);
-        assert_eq!(tasks[0].model, "sonnet");
-        assert!(tasks[0].prompt.contains("CONTRATO DO WORKER"));
-        assert!(tasks[0].prompt.contains("Mapeie src/lib.rs."));
+        let worker_tasks: Vec<_> = tasks.iter().filter(|t| !t.id.starts_with("lead-")).collect();
+        assert_eq!(worker_tasks.len(), 1);
+        assert_eq!(worker_tasks[0].mode, AgentMode::ReadOnly);
+        assert_eq!(worker_tasks[0].model, "sonnet");
+        assert!(worker_tasks[0].prompt.contains("CONTRATO DO WORKER"));
+        assert!(worker_tasks[0].prompt.contains("Mapeie src/lib.rs."));
     }
     assert_eq!(*h.tools.calls.lock().unwrap(), vec!["file_read".to_string()]);
 
@@ -471,10 +472,10 @@ async fn background_task_frees_the_chat_and_replies_later() {
     let mut got_reply = false;
     let mut title = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while tokio::time::Instant::now() < deadline && !got_reply {
+    while tokio::time::Instant::now() < deadline && (!got_reply || title.is_empty()) {
         match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
             Ok(Ok(SageEvent::PlanReady { title: t, .. })) => title = t,
-            Ok(Ok(SageEvent::Reply { full, .. })) if full.contains("main") || full.contains("Achei") => got_reply = true,
+            Ok(Ok(SageEvent::Reply { full, .. })) if !full.starts_with("Certo —") && (full.contains("main") || full.contains("Achei")) => got_reply = true,
             _ => {}
         }
     }

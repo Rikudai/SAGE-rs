@@ -1,0 +1,8 @@
+{
+  "provider": "groq",
+  "model": "whisper-large-v3-turbo",
+  "language": "pt",
+  "push_to_talk_key": "F24",
+  "sample_rate": 16000,
+  "silence_threshold_ms": 700
+}

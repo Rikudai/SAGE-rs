@@ -1,0 +1,5 @@
+id: sound-effects-volume
+name: Sound Effects Volume
+version: 1.0.0
+description: Controle de volume para efeitos sonoros do S.A.G.E.
+capabilities: [audio-control]

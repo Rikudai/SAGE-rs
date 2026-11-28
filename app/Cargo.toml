@@ -28,6 +28,7 @@ image.workspace = true
 tray-icon = "0.21"
 global-hotkey = "0.7"
 egui_commonmark = "0.26"
+arboard = "3"
 
 [build-dependencies]
 embed-resource = "3"

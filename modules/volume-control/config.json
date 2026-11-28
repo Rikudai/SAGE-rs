@@ -1,0 +1,7 @@
+{
+  "master_volume": 1.0,
+  "tts_volume": 1.0,
+  "effects_volume": 1.0,
+  "voice_enabled": true,
+  "enable_sfx": true
+}

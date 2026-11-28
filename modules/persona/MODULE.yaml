@@ -1,0 +1,11 @@
+id: persona
+name: Personalidade e Regras
+version: 0.1.0
+kind: core
+subsystem: persona
+description: Personalidade do S.A.G.E. (Rimuru Tempest amigável e direto), regras de conduta, acesso total ao PC e templates de fala.
+enabled: true
+code_paths:
+  - crates/sage-core/src/persona.rs
+  - data/persona.json
+tools: []

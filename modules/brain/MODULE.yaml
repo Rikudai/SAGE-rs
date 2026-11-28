@@ -1,0 +1,16 @@
+id: brain
+name: Cérebro Orquestrador
+version: 0.1.0
+kind: core
+subsystem: brain
+description: Orquestrador multi-agente 'plan big, execute small', triagem rápida, despacho de ondas de workers, controle de cotas e playbooks.
+enabled: true
+code_paths:
+  - crates/sage-brain/src/lib.rs
+  - crates/sage-brain/src/triage.rs
+  - crates/sage-brain/src/lead.rs
+  - crates/sage-brain/src/waves.rs
+  - crates/sage-brain/src/playbooks.rs
+  - crates/sage-brain/src/quota.rs
+  - crates/sage-brain/src/report.rs
+tools: []

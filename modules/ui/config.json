@@ -1,0 +1,9 @@
+{
+  "theme": "dark",
+  "font_size": 14.0,
+  "show_tray_icon": true,
+  "start_minimized": false,
+  "always_on_top": false,
+  "task_panel_visible": true,
+  "reasoning_panel_visible": true
+}

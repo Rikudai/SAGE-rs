@@ -1,0 +1,13 @@
+id: voice
+name: Voz e Síntese
+version: 0.1.0
+kind: core
+subsystem: voice
+description: Síntese de voz neural (TTS via Fish Audio, Edge TTS e Kokoro local), reprodução de áudio via Rodio e controle de mídia SMTC.
+enabled: true
+code_paths:
+  - crates/sage-voice/src/lib.rs
+  - crates/sage-voice/src/audio.rs
+  - crates/sage-voice/src/tts.rs
+  - crates/sage-voice/src/playback.rs
+tools: []

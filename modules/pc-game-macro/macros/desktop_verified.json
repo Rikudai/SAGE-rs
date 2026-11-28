@@ -1,0 +1,61 @@
+{
+  "game": "desktop",
+  "description": "General verified Windows 11 desktop automation presets using Set-of-Mark grid clicking and TokenGate change verification.",
+  "presets": {
+    "desktop_verified_click_grid": {
+      "description": "Clica em uma célula Set-of-Mark (ex. 'D3') na tela do Windows e verifica mudança visual via TokenGate.",
+      "verify_changed": true,
+      "verify_roi": "full",
+      "grid_roi": "full",
+      "parameters": {
+        "target_cell": {
+          "type": "string",
+          "description": "Célula da grade Set-of-Mark (ex. 'D3' ou 'D3:br')."
+        },
+        "button": {
+          "type": "string",
+          "default": "left",
+          "description": "Botão do mouse ('left', 'right', 'middle')."
+        },
+        "clicks": {
+          "type": "integer",
+          "default": 1,
+          "description": "Quantidade de cliques (1 ou 2)."
+        }
+      },
+      "steps": [
+        { "action": "click_grid", "cell": "{{target_cell}}", "button": "{{button}}", "clicks": "{{clicks}}" },
+        { "action": "wait_ms", "ms": 320 }
+      ]
+    },
+    "desktop_open_and_verify": {
+      "description": "Abre um aplicativo pelo Menu Iniciar do Windows digitando o nome e confirma abertura via TokenGate.",
+      "verify_changed": true,
+      "verify_roi": "full",
+      "parameters": {
+        "app_name": {
+          "type": "string",
+          "description": "Nome do aplicativo ou comando para buscar no Menu Iniciar."
+        }
+      },
+      "steps": [
+        { "action": "key_tap", "key": "win", "hold_ms": 60 },
+        { "action": "wait_ms", "ms": 380 },
+        { "action": "type_text", "text": "{{app_name}}", "interval_ms": 22 },
+        { "action": "wait_ms", "ms": 320 },
+        { "action": "key_tap", "key": "enter", "hold_ms": 65 },
+        { "action": "wait_ms", "ms": 950 }
+      ]
+    },
+    "desktop_focus_window": {
+      "description": "Alterna o foco para a janela anterior (Alt+Tab) e verifica se a tela mudou via TokenGate.",
+      "verify_changed": true,
+      "verify_roi": "full",
+      "parameters": {},
+      "steps": [
+        { "action": "key_combo", "keys": ["alt", "tab"], "hold_ms": 80 },
+        { "action": "wait_ms", "ms": 350 }
+      ]
+    }
+  }
+}

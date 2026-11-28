@@ -1,0 +1,10 @@
+id: text
+name: Processamento de Texto
+version: 0.1.0
+kind: core
+subsystem: text
+description: Heurísticas textuais, cálculo de complexidade, limpeza de markdown, detecção de tarefas e sanitização de prompts.
+enabled: true
+code_paths:
+  - crates/sage-core/src/text.rs
+tools: []

@@ -6,6 +6,7 @@
 pub mod config;
 pub mod events;
 pub mod llm;
+pub mod modules;
 pub mod paths;
 pub mod persona;
 pub mod text;
@@ -14,4 +15,5 @@ pub mod tools;
 pub use config::Config;
 pub use events::{AppStatus, EventBus, SageEvent};
 pub use llm::*;
+pub use modules::{LoadedModule, ModuleKind, ModuleManifest, ModuleRegistry, ModuleToolSpec};
 pub use tools::{MemoryHook, ToolResult, ToolSpec, Toolbox};

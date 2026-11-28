@@ -1,0 +1,12 @@
+id: listening
+name: Audição e Transcrição
+version: 0.1.0
+kind: core
+subsystem: listening
+description: Captura de microfone com cancelamento de ruído e transcrição rápida de fala para texto (STT via Groq Whisper e Gemini).
+enabled: true
+code_paths:
+  - crates/sage-voice/src/stt.rs
+  - crates/sage-core/src/llm.rs
+  - crates/sage-providers/src/transcribe.rs
+tools: []

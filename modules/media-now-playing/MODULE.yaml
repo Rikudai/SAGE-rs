@@ -1,0 +1,24 @@
+id: media-now-playing
+name: Mídia em Reprodução
+version: 0.1.0
+kind: capability
+description: Consulta em tempo real qual música, podcast ou vídeo está tocando no Windows 11 via WinRT GSMTC e players locais (Spotify, navegadores, VLC).
+enabled: true
+triggers:
+  - musica
+  - música
+  - tocando
+  - spotify
+  - now playing
+  - som
+  - reproduzindo
+  - faixa
+tools:
+  - name: media_now_playing
+    description: Consulta em tempo real a música ou mídia que está tocando agora no computador (título, artista, álbum, aplicativo e status).
+    parameters:
+      type: object
+      properties: {}
+    command: powershell.exe -NoProfile -ExecutionPolicy Bypass -File get_media.ps1
+    shell: powershell
+    timeout_secs: 15

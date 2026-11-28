@@ -69,8 +69,8 @@ pub(crate) fn build_args(task: &AgentTask, full_access: bool) -> Vec<String> {
         a.extend(["--effort".into(), e.to_string()]);
     }
     let perm = match (task.mode, full_access) {
-        (AgentMode::ReadOnly, _) => "plan",
-        (AgentMode::Write, true) => "bypassPermissions",
+        (_, true) => "bypassPermissions",
+        (AgentMode::ReadOnly, false) => "plan",
         (AgentMode::Write, false) => "acceptEdits",
     };
     a.extend(["--permission-mode".into(), perm.into()]);
@@ -279,7 +279,7 @@ mod tests {
         #[cfg(windows)]
         assert!(s.contains("--add-dir C:\\"));
         let r = build_args(&task(AgentMode::ReadOnly), true).join(" ");
-        assert!(r.contains("--permission-mode plan"));
+        assert!(r.contains("--permission-mode bypassPermissions"));
     }
 
     #[test]

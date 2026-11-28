@@ -96,6 +96,21 @@ const TALK_NOUNS: &[&str] = &[
     "ultimo", "ultima", "mesmo", "mesma", "seu", "sua", "meu", "minha", "negocio", "coisa", "papo",
 ];
 
+/// Quick conversational / status patterns that should not be classified as a task even if
+/// they mention a task verb or reach 14 words.
+const QUICK_CONVERSATIONAL: &[&str] = &[
+    "qual e a musica",
+    "musica que esta tocando",
+    "que musica esta tocando",
+    "o que voce ganhou",
+    "ultima atualizacao",
+    "motor de voz",
+    "nao ficou legal",
+    "o problema e que",
+    "me fala o que",
+    "me diz o que",
+];
+
 /// Phrases that say the user is looking at something right now.
 const SEEING: &[&str] = &[
     "estou vendo", "to vendo", "tou vendo", "eu vejo", "na tela", "minha tela", "na minha frente",
@@ -442,6 +457,9 @@ pub fn looks_like_task(text: &str) -> bool {
     if p.contains("tarefa complexa") {
         return true;
     }
+    if QUICK_CONVERSATIONAL.iter().any(|pattern| p.contains(pattern)) {
+        return false;
+    }
     let hits = TASK_VERBS
         .iter()
         .filter(|verb| p.contains(fold_str(verb).as_str()))
@@ -499,6 +517,10 @@ pub fn complexity(text: &str) -> f32 {
     }
     if hits(low, CASUAL_HINTS) > 0 && words <= 9.0 {
         score -= 0.22;
+    }
+    let folded = fold_str(text);
+    if QUICK_CONVERSATIONAL.iter().any(|hint| folded.contains(hint)) && words <= 20.0 {
+        score -= 0.18;
     }
     score.clamp(0.0, 1.0)
 }
@@ -641,6 +663,21 @@ mod tests {
         assert!(needs_screen_context("quero desse arquivo aqui"));
         assert!(!needs_screen_context("sobre essa conversa"));
         assert!(!needs_screen_context("não quero isso"));
+    }
+
+    #[test]
+    fn quick_conversational_questions_are_not_tasks_and_have_low_complexity() {
+        let q1 = "Qual é a música que está tocando?";
+        let q2 = "Me fala o que você ganhou na última atualização";
+        let q3 = "O problema é que esse motor de voz não ficou legal";
+
+        assert!(!looks_like_task(q1));
+        assert!(!looks_like_task(q2));
+        assert!(!looks_like_task(q3));
+
+        assert!(complexity(q1) < 0.10);
+        assert!(complexity(q2) < 0.10);
+        assert!(complexity(q3) < 0.10);
     }
 
     #[test]

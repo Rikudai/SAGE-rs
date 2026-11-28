@@ -13,6 +13,10 @@ fn t() -> bool {
     true
 }
 
+fn default_volume() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct ModelRef {
     /// Provider id: "gemini", "groq", "cerebras", "openrouter", "mistral", "nvidia",
@@ -74,6 +78,10 @@ pub struct Config {
     // ---- voice
     #[serde(default = "t")]
     pub voice_enabled: bool,
+    #[serde(default = "default_volume")]
+    pub master_volume: f32,
+    #[serde(default = "default_volume")]
+    pub tts_volume: f32,
     #[serde(default = "t")]
     pub speak_greetings: bool,
     #[serde(default)]
@@ -188,6 +196,8 @@ pub struct Config {
     pub pet_free_will: bool,
     #[serde(default = "t")]
     pub enable_sfx: bool,
+    #[serde(default = "default_volume")]
+    pub effects_volume: f32,
 
     // ---- brain (new in the Rust port)
     /// Active profile of config/playbooks.yaml: "base", "savings" or "aggressive".
@@ -260,6 +270,22 @@ impl Config {
         })
     }
 
+    /// Effective voice (TTS) playback volume in `0.0..=1.0`, respecting `voice_enabled`.
+    pub fn effective_voice_volume(&self) -> f32 {
+        if !self.voice_enabled {
+            return 0.0;
+        }
+        self.master_volume.clamp(0.0, 1.0) * self.tts_volume.clamp(0.0, 1.0)
+    }
+
+    /// Effective sound effects (SFX) playback volume in `0.0..=1.0`, respecting `enable_sfx`.
+    pub fn effective_effects_volume(&self) -> f32 {
+        if !self.enable_sfx {
+            return 0.0;
+        }
+        self.master_volume.clamp(0.0, 1.0) * self.effects_volume.clamp(0.0, 1.0)
+    }
+
     /// JSON copy with every secret replaced, safe for logs and worker briefs.
     pub fn redacted(&self) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
@@ -301,6 +327,44 @@ mod tests {
         assert_eq!(back["swarm_max_tasks"], 12);
         assert_eq!(back["cloud_providers"]["groq"]["weird"], 1);
         assert_eq!(c.redacted()["gemini_api_key"], "<redacted>");
+    }
+
+    #[test]
+    fn volume_defaults_clamping_and_mute() {
+        let mut c = Config::default();
+        assert!((c.master_volume - 1.0).abs() < f32::EPSILON);
+        assert!((c.tts_volume - 1.0).abs() < f32::EPSILON);
+        assert!((c.effects_volume - 1.0).abs() < f32::EPSILON);
+        assert!(c.voice_enabled);
+        assert!(c.enable_sfx);
+        assert!((c.effective_voice_volume() - 1.0).abs() < f32::EPSILON);
+        assert!((c.effective_effects_volume() - 1.0).abs() < f32::EPSILON);
+
+        c.master_volume = 0.5;
+        c.tts_volume = 0.8;
+        c.effects_volume = 0.4;
+        assert!((c.effective_voice_volume() - 0.4).abs() < 1e-6);
+        assert!((c.effective_effects_volume() - 0.2).abs() < 1e-6);
+
+        // Clamping out-of-range values
+        c.master_volume = 2.5;
+        c.tts_volume = -0.3;
+        c.effects_volume = 1.8;
+        assert!((c.effective_voice_volume() - 0.0).abs() < f32::EPSILON);
+        assert!((c.effective_effects_volume() - 1.0).abs() < f32::EPSILON);
+
+        // Mute switches
+        c.master_volume = 0.8;
+        c.tts_volume = 0.9;
+        c.effects_volume = 0.7;
+        c.voice_enabled = false;
+        assert_eq!(c.effective_voice_volume(), 0.0);
+        assert!((c.effective_effects_volume() - 0.56).abs() < 1e-6);
+
+        c.voice_enabled = true;
+        c.enable_sfx = false;
+        assert!((c.effective_voice_volume() - 0.72).abs() < 1e-6);
+        assert_eq!(c.effective_effects_volume(), 0.0);
     }
 }
 

@@ -83,6 +83,8 @@ pub struct Runtime {
     hub: Arc<SwapHub>,
     tools: Arc<SwapTools>,
     pub memory: Arc<sage_tools::memory::MemoryStore>,
+    pub modules: Arc<sage_core::ModuleRegistry>,
+    module_builder: Arc<sage_tools::module_builder::ModuleBuilder>,
     extra: Vec<Arc<dyn Toolbox>>,
 }
 
@@ -94,14 +96,27 @@ impl Runtime {
             .thread_name("sage-rt")
             .build()?;
         let bus = EventBus::new();
-        let snapshot = cfg.read().map_err(|_| anyhow::anyhow!("config travada"))?.clone();
+        let _ = std::fs::create_dir_all(sage_core::paths::projects());
+        let modules = sage_core::ModuleRegistry::open(sage_core::paths::modules());
+        let mut snapshot = cfg.read().map_err(|_| anyhow::anyhow!("config travada"))?.clone();
+        modules.apply_to_config(&mut snapshot);
+        if let Ok(mut w) = cfg.write() {
+            *w = snapshot.clone();
+        }
 
         let swap_hub = Arc::new(SwapHub(RwLock::new(Arc::new(sage_providers::Hub::new(&snapshot)?))));
         let memory = sage_tools::memory::MemoryStore::open(sage_core::paths::data().join("memory"));
         let skills = Arc::new(sage_tools::skills::SkillCatalog::new(sage_core::paths::root()));
+        let module_builder = Arc::new(sage_tools::module_builder::ModuleBuilder::new(
+            sage_core::paths::root().to_path_buf(),
+            modules.clone(),
+            swap_hub.clone() as Arc<dyn ModelHub>,
+            bus.clone(),
+        ));
         let extra: Vec<Arc<dyn Toolbox>> = vec![
             Arc::new(sage_tools::memory::MemoryTools(memory.clone())),
             Arc::new(sage_tools::skills::SkillTools(skills)),
+            Arc::new(sage_tools::modules::ModuleToolbox::new(modules.clone(), module_builder.clone())),
             Arc::new(sage_tools::update::UpdateTools { root: sage_core::paths::root().to_path_buf() }),
             // Auto-edição: muda o próprio código numa cópia, testa, aplica e reinicia.
             Arc::new(sage_tools::selfedit::SelfEdit::new(
@@ -122,6 +137,7 @@ impl Runtime {
             let mem: Arc<dyn sage_core::MemoryHook> = memory.clone();
             sage_brain::Brain::new_with_memory(cfg.clone(), hub, tools, bus.clone(), Some(mem))?
         };
+        brain.set_modules(modules.clone());
         // Tarefas longas vão para o segundo plano; o chat segue respondendo.
         brain.enable_background_tasks();
         rt.spawn(brain.run(rx));
@@ -153,7 +169,30 @@ impl Runtime {
             sage_voice::tts::start_local_server();
         }
 
-        Ok(Self { rt, bus, cmd: tx, voice, hub: swap_hub, tools: swap_tools, memory, extra })
+        Ok(Self { rt, bus, cmd: tx, voice, hub: swap_hub, tools: swap_tools, memory, modules, module_builder, extra })
+    }
+
+    /// Recarrega todos os módulos em quente (disco -> registro + cérebro).
+    pub fn reload_modules(&self) -> usize {
+        let count = self.modules.reload();
+        self.send(Command::ReloadConfig);
+        count
+    }
+
+    /// Dispara o Motor Construtor de Módulos em segundo plano (com Alethe + Tier Strong).
+    pub fn build_module(&self, goal: String, native: bool) {
+        let builder = self.module_builder.clone();
+        let bus = self.bus.clone();
+        let scope = if native { "native" } else { "module" };
+        self.rt.spawn(async move {
+            let res = builder.build("", &goal, scope).await;
+            let text = if res.details.trim().is_empty() { res.spoken.clone() } else { res.details.clone() };
+            bus.emit(SageEvent::Reply {
+                spoken: res.spoken,
+                full: text,
+                emotion: Some(if res.ok { "orgulhoso" } else { "triste" }.into()),
+            });
+        });
     }
 
     /// Aplica uma config nova sem reiniciar: modelos/chaves, ferramentas, voz e playbooks.

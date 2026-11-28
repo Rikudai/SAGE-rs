@@ -39,6 +39,12 @@ pub fn assets() -> PathBuf {
 pub fn data() -> PathBuf {
     root().join("data")
 }
+pub fn modules() -> PathBuf {
+    root().join("modules")
+}
+pub fn projects() -> PathBuf {
+    root().join("projects")
+}
 pub fn runs() -> PathBuf {
     data().join("runs")
 }
