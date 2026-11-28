@@ -203,6 +203,76 @@ fn dedup(chain: Vec<ModelRef>) -> Vec<ModelRef> {
     out
 }
 
+/// Confere no disco os arquivos citados pelos workers (caminhos do Windows e links
+/// file:///): existe, tamanho e se foi modificado durante a tarefa. Evidência real para a
+/// verificação, que não depende de o worker ter contado as próprias ferramentas.
+fn check_files(text: &str, run_started: std::time::SystemTime) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    let text = text.replace("file:///", "").replace("%20", " ");
+    let bytes: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i + 2 < bytes.len() && out.len() < 8 {
+        let is_drive = bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == ':'
+            && (bytes[i + 2] == '\\' || bytes[i + 2] == '/')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+        if !is_drive {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && !matches!(bytes[j], '\n' | '\r' | '"' | '\'' | '`' | '<' | '>' | '|' | '*' | '?' | ')' | ']' | '(' | '[') {
+            j += 1;
+        }
+        let raw: String = bytes[i..j].iter().collect();
+        i = j;
+        // Corta pontuação final e espaços ("arquivo.pdf." / "arquivo.pdf, e").
+        // Candidatos: o trecho inteiro e os cortes em cada espaço (do maior para o menor).
+        let mut cands: Vec<String> = Vec::new();
+        let mut cand = raw.trim_end_matches(['.', ',', ';', ':', ' ']).to_string();
+        loop {
+            cands.push(cand.clone());
+            match cand.rfind(' ') {
+                Some(k) => cand = cand[..k].trim_end_matches(['.', ',', ';', ':', ' ']).to_string(),
+                None => break,
+            }
+        }
+        let has_ext = |c: &str| {
+            let name = c.rsplit(['\\', '/']).next().unwrap_or("");
+            name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && (1..=6).contains(&ext.len()) && ext.chars().all(|ch| ch.is_ascii_alphanumeric()))
+        };
+        let Some(chosen) = cands
+            .iter()
+            .find(|c| std::path::Path::new(c.as_str()).exists())
+            .or_else(|| cands.iter().find(|c| has_ext(c)))
+        else {
+            continue;
+        };
+        let path = std::path::PathBuf::from(chosen);
+        let key = path.to_string_lossy().to_lowercase();
+        if key.len() < 4 || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        match std::fs::metadata(&path) {
+            Ok(md) if md.is_file() => {
+                let fresh = md.modified().ok().is_some_and(|m| m >= run_started);
+                let ago = md.modified().ok().and_then(|m| m.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(0);
+                out.push(format!(
+                    "{} existe, {} bytes, modificado há {ago}s ({})",
+                    path.display(),
+                    md.len(),
+                    if fresh { "durante esta tarefa" } else { "ANTES desta tarefa" }
+                ));
+            }
+            Ok(md) if md.is_dir() => out.push(format!("{} é uma pasta que existe", path.display())),
+            _ => out.push(format!("{} NÃO existe no disco", path.display())),
+        }
+    }
+    out
+}
+
 /// Todos os modelos citados nos playbooks (lead, triagem, revisão e tiers), para o banco.
 fn configured_models(pb: &Playbooks) -> Vec<ModelRef> {
     let mut out: Vec<ModelRef> = pb.lead.iter().chain(&pb.triage).chain(&pb.review).cloned().collect();
@@ -244,6 +314,8 @@ struct RunCtx {
     /// (por exemplo, fizeram a tarefa em vez de devolver o JSON do plano): não são
     /// chamados de novo nesta execução.
     failed_lead: Mutex<Vec<String>>,
+    /// Início da execução (para saber se um arquivo citado foi gerado nesta tarefa).
+    started: std::time::SystemTime,
 }
 
 /// A lead call: chain, prompts, where to stream.
@@ -1366,6 +1438,7 @@ Resultado da ferramenta:
             recall,
             low_quota_ok: tokio::sync::Mutex::new(None),
             failed_lead: Mutex::new(Vec::new()),
+            started: std::time::SystemTime::now(),
         };
         let bus = &self.inner.bus;
 
@@ -1664,7 +1737,14 @@ Resultado da ferramenta:
 
         let req = ChatRequest {
             system: self.lead_system(ctx),
-            messages: vec![Message::user(templates::verify_prompt(&ctx.request, scope, verify_how, waves, attempt))],
+            messages: vec![Message::user(templates::verify_prompt(
+                &ctx.request,
+                scope,
+                verify_how,
+                waves,
+                attempt,
+                &check_files(workers.iter().map(|w| format!("{}\n{}", w.summary, w.output)).collect::<Vec<_>>().join("\n").as_str(), ctx.started),
+            ))],
             temperature: Some(0.1),
             max_tokens: Some(512),
             json: true,
@@ -2394,6 +2474,24 @@ mod tests {
         let d = dedup(vec![ModelRef::new("a", "m"), ModelRef::new("a", "m"), ModelRef::new("b", "m")]);
         assert_eq!(d.len(), 2);
         assert!(new_run_id().len() > 16);
+    }
+
+    #[test]
+    fn check_files_confirms_cited_files_on_disk() {
+        let started = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        let dir = std::env::temp_dir().join(format!("sage chk {}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("mural final.pdf");
+        std::fs::write(&pdf, b"12345").unwrap();
+        let text = format!(
+            "Pronto — gerei o [mural](file:///{}) e conferi. Também {}.",
+            pdf.display().to_string().replace(' ', "%20"),
+            dir.join("nao-existe.png").display()
+        );
+        let lines = check_files(&text, started);
+        assert!(lines.iter().any(|l| l.contains("mural final.pdf existe, 5 bytes") && l.contains("durante esta tarefa")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("nao-existe.png NÃO existe")), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

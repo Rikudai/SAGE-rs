@@ -57,7 +57,9 @@ Responda só com JSON:\n\
 }
 
 /// Passo 4 do fluxo verificado: conferir evidência real após execução; se falhou, diagnosticar e redefinir escopo.
-pub fn verify_prompt(request: &str, scope: &str, verify_how: &str, waves: &[WaveReport], attempt: u8) -> String {
+/// `checked`: linhas do que o S.A.G.E. conferiu sozinho (arquivos citados existem, tamanho e
+/// quando foram modificados).
+pub fn verify_prompt(request: &str, scope: &str, verify_how: &str, waves: &[WaveReport], attempt: u8, checked: &[String]) -> String {
     let mut s = format!(
         "{VERIFY_MARKER} (tentativa {attempt})\nPEDIDO DO USUÁRIO:\n{}\n\nESCOPO DEFINIDO:\n{}\n\nCRITÉRIO DE CONFIRMAÇÃO:\n{}\n\nEVIDÊNCIAS EXECUTADAS:\n",
         request.trim(),
@@ -65,18 +67,34 @@ pub fn verify_prompt(request: &str, scope: &str, verify_how: &str, waves: &[Wave
         verify_how.trim()
     );
     for w in waves.iter().flat_map(|w| w.workers.iter()) {
+        // Agentes de CLI usam as próprias ferramentas (shell, Python, leitura de arquivos) e o
+        // relatório não conta essas chamadas: tool_calls=0 ali não significa "não fez nada".
+        let tools = if crate::playbooks::is_cli_provider(&w.provider) {
+            format!("agente de CLI {}, ferramentas internas não contadas", w.provider)
+        } else {
+            format!("tool_calls={}", w.tool_calls)
+        };
         s.push_str(&format!(
-            "- {} (status={}, tool_calls={}): {}\nSaída:\n{}\n",
+            "- {} (status={}, {tools}): {}\nSaída:\n{}\n",
             w.id,
             status_label(w.status),
-            w.tool_calls,
             w.summary.trim(),
             clip(w.output.trim(), 2500)
         ));
     }
+    if !checked.is_empty() {
+        s.push_str("\nCONFERIDO PELO S.A.G.E. NO DISCO AGORA (evidência real, independente do worker):\n");
+        for line in checked {
+            s.push_str("- ");
+            s.push_str(line);
+            s.push('\n');
+        }
+    }
     s.push_str(
-        "\nJulgue ESTRITAMENTE pelas evidências acima (tool_calls reais e saídas observadas), NUNCA só pela palavra do worker.\n\
-- Se `tool_calls == 0` num pedido que exigia ação/verificação, `verified` DEVE ser `false`.\n\
+        "\nJulgue ESTRITAMENTE pelas evidências acima (chamadas de ferramenta, saídas observadas e o que o S.A.G.E. conferiu no disco), NUNCA só pela palavra do worker.\n\
+- Se um worker de API tem `tool_calls == 0` num pedido que exigia ação/verificação, `verified` DEVE ser `false`.\n\
+- Para agentes de CLI, a ausência de contagem de ferramentas NÃO é motivo de reprovação: julgue pela saída e pela conferência no disco.\n\
+- Arquivo citado que existe e foi modificado durante a tarefa é evidência de que ele foi gerado; detalhes visuais que não dá para conferir não justificam repetir a tarefa inteira.\n\
 - Se não foi confirmado com sucesso, diagnostique o erro real em `diagnosis`, redefina a abordagem/escopo em `redefined_scope`, e se faltar um módulo novo descreva em `needs_module` (senão deixe vazio).\n\
 Responda só com JSON:\n\
 {\"verified\": true, \"diagnosis\": \"...\", \"redefined_scope\": \"...\", \"needs_module\": \"\"}"
