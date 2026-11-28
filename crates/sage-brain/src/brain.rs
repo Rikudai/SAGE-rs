@@ -43,6 +43,7 @@ const LEAD_PHASE: &str = "lead";
 const TASK_COMPLEXITY: f32 = 0.72;
 const TURN_QUEUE: usize = 16;
 /// Tarefas orquestradas ao mesmo tempo em segundo plano (as outras esperam a vez).
+/// Tarefas orquestradas rodando ao mesmo tempo; as demais esperam na fila ("Na fila").
 const MAX_BACKGROUND_TASKS: usize = 3;
 const DEFAULT_MAX_UNITS: usize = 12;
 const STOPPED_NOTE: &str = "Parei a execução, como você pediu.";
@@ -359,6 +360,8 @@ struct Inner {
     /// Tarefas em segundo plano: chave -> (título, cancelamento).
     bg_runs: Mutex<BTreeMap<String, (String, CancellationToken)>>,
     bg_slots: Arc<Semaphore>,
+    /// `run_id` of the orchestration running in the foreground (background tasks off).
+    fg_run: Mutex<Option<String>>,
     /// Imagens do pedido atual (vão na última mensagem do usuário).
     images: Mutex<Vec<Vec<u8>>>,
     modules: RwLock<Option<Arc<sage_core::ModuleRegistry>>>,
@@ -425,6 +428,7 @@ impl Brain {
                 memory: opts.memory,
                 recall: Mutex::new(String::new()),
                 background: AtomicBool::new(false),
+                fg_run: Mutex::new(None),
                 bg_runs: Mutex::new(BTreeMap::new()),
                 bg_slots: Arc::new(Semaphore::new(MAX_BACKGROUND_TASKS)),
                 images: Mutex::new(Vec::new()),
@@ -474,6 +478,24 @@ impl Brain {
             any = true;
         }
         any
+    }
+
+    /// Cancels one orchestrated task by its `run_id` (`Command::CancelRun`): a background
+    /// task (queued or running) or the foreground request when it is that run. False when
+    /// no such task is running.
+    pub fn cancel_run(&self, run_id: &str) -> bool {
+        if let Some((_, t)) = lock(&self.inner.bg_runs).get(run_id) {
+            t.cancel();
+            return true;
+        }
+        let fg = lock(&self.inner.fg_run).clone();
+        if fg.as_deref() == Some(run_id)
+            && let Some(t) = lock(&self.inner.current).as_ref()
+        {
+            t.cancel();
+            return true;
+        }
+        false
     }
 
     /// Answers a `ConfirmRequest` (`Command::Confirm`).
@@ -527,6 +549,11 @@ impl Brain {
                 }
                 Command::StopRun => {
                     self.stop();
+                }
+                Command::CancelRun { run_id } => {
+                    if !self.cancel_run(&run_id) {
+                        tracing::debug!("cancelar {run_id}: a tarefa já tinha terminado");
+                    }
                 }
                 Command::ReloadConfig => {
                     if let Err(e) = self.reload_playbooks() {
@@ -631,17 +658,29 @@ impl Brain {
     /// senão aqui mesmo.
     async fn start_task(&self, text: &str, cfg: &CfgView, cancel: &CancellationToken) -> TurnOutcome {
         let recall = lock(&self.inner.recall).clone();
-        if !self.inner.background.load(Ordering::Relaxed) {
-            return self.orchestrate(text, cfg, cancel, recall).await;
-        }
         let key = new_run_id();
-        let token = CancellationToken::new();
         let title = short_title(text);
+        self.inner.bus.emit(SageEvent::TaskQueued { run_id: key.clone(), title: title.clone(), request: text.to_string() });
+        if !self.inner.background.load(Ordering::Relaxed) {
+            *lock(&self.inner.fg_run) = Some(key.clone());
+            self.inner.bus.emit(SageEvent::TaskStarted { run_id: key.clone() });
+            let out = self.orchestrate(text, cfg, cancel, recall, key).await;
+            *lock(&self.inner.fg_run) = None;
+            return out;
+        }
+        let token = CancellationToken::new();
         lock(&self.inner.bg_runs).insert(key.clone(), (title, token.clone()));
         let (me, req, cfg) = (self.clone(), text.to_string(), cfg.clone());
         tokio::spawn(async move {
-            let permit = me.inner.bg_slots.clone().acquire_owned().await.ok();
-            let out = me.orchestrate(&req, &cfg, &token, recall).await;
+            // Cancelada ainda na fila: não chega a ocupar uma vaga.
+            let permit = tokio::select! {
+                p = me.inner.bg_slots.clone().acquire_owned() => p.ok(),
+                _ = token.cancelled() => None,
+            };
+            if permit.is_some() {
+                me.inner.bus.emit(SageEvent::TaskStarted { run_id: key.clone() });
+            }
+            let out = me.orchestrate(&req, &cfg, &token, recall, key.clone()).await;
             drop(permit);
             lock(&me.inner.bg_runs).remove(&key);
             if let Some(m) = &me.inner.memory {
@@ -722,13 +761,16 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
     }
 
     fn lead_chain(&self, pb: &Playbooks, cfg: &CfgView) -> Vec<ModelRef> {
-        dedup(pb.lead.iter().chain(cfg.brain_chain.iter()).cloned().collect())
+        let mut chain = dedup(pb.lead.iter().chain(cfg.brain_chain.iter()).cloned().collect());
+        chain.retain(|m| !pb.is_disabled(&m.provider));
+        chain
     }
 
     fn triage_chain(&self, pb: &Playbooks, cfg: &CfgView) -> Vec<ModelRef> {
         let mut chain: Vec<ModelRef> = pb.triage.clone();
         chain.extend(cfg.fast.iter().cloned());
         chain.extend(self.lead_chain(pb, cfg).into_iter().filter(|m| !is_cli_provider(&m.provider)));
+        chain.retain(|m| !pb.is_disabled(&m.provider));
         dedup(chain)
     }
 
@@ -819,7 +861,7 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
                     timeout_secs: 180,
                     resume_session: None,
                 };
-                let sink = stream.map(|s| worker::stream_sink(&self.inner.bus, s));
+                let sink = stream.map(|s| worker::stream_sink(&self.inner.bus, run.map_or("", |r| r.env.run_id.as_str()), s));
                 let res = tokio::select! {
                     _ = cancel.cancelled() => return Err(LlmError::Other(anyhow::anyhow!("execução cancelada"))),
                     r = cli.run(task, sink) => r,
@@ -868,7 +910,7 @@ Se o usuário perguntar delas, diga que estão em andamento. Você segue livre p
             if m.effort.is_some() {
                 this_req.thinking.clone_from(&m.effort);
             }
-            let sink = stream.map(|s| worker::stream_sink(&self.inner.bus, s));
+            let sink = stream.map(|s| worker::stream_sink(&self.inner.bus, run.map_or("", |r| r.env.run_id.as_str()), s));
             let call_timeout = Duration::from_secs(if run.is_some() { 60 } else { 20 });
             let res = tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Other(anyhow::anyhow!("execução cancelada"))),
@@ -1110,6 +1152,7 @@ reconheça com honestidade que entendeu e que vai aplicar nas próximas tarefas 
             tool: name.to_string(),
             args,
             ok: result.ok,
+            run_id: String::new(),
         });
         // Ferramenta de consulta: o resultado volta ao modelo, que responde com o dado
         // de fato (em vez de "vou checar..." dito antes de saber a resposta).
@@ -1181,13 +1224,19 @@ Resultado da ferramenta:
 
     // ------------------------------------------------------------------ orchestration
 
-    async fn orchestrate(&self, request: &str, cfg: &CfgView, cancel: &CancellationToken, recall: String) -> TurnOutcome {
+    async fn orchestrate(
+        &self,
+        request: &str,
+        cfg: &CfgView,
+        cancel: &CancellationToken,
+        recall: String,
+        run_id: String,
+    ) -> TurnOutcome {
         let started = Instant::now();
         let started_at = Utc::now();
         let pb = self.playbooks();
         let profile = pb.active_profile(cfg.profile.as_deref());
         let policy = pb.quota_policy(&profile);
-        let run_id = new_run_id();
         let env = WorkerEnv {
             run_id: run_id.clone(),
             bus: self.inner.bus.clone(),
@@ -1433,6 +1482,7 @@ Resultado da ferramenta:
             summary: report.summary_line(),
             usage,
             path: path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            status: report.status.key().to_string(),
         });
         TurnOutcome { kind: TurnKind::Task, spoken, full, emotion, report: Some(report), report_path: path, background: false }
     }
@@ -1545,6 +1595,7 @@ Resultado da ferramenta:
             tool: "module_build".to_string(),
             args: clip(capability, 200),
             ok: res.ok,
+            run_id: ctx.env.run_id.clone(),
         });
     }
 
@@ -1840,10 +1891,17 @@ Resultado da ferramenta:
                 front.clone_from(&r.apply.provider);
             }
         }
+        let route = ctx.pb.kind_route(unit.kind.as_str()).cloned().unwrap_or_default();
+        if let Some(min) = route.min_tier
+            && tier < min
+        {
+            tier = min;
+        }
         if unit.is_risky() && tier == Tier::Cheap {
             tier = Tier::Standard;
         }
-        let mut order: Vec<String> = ctx.pb.provider_order().into_iter().filter(|p| available.contains(p)).collect();
+        let mut order: Vec<String> =
+            ctx.pb.provider_order_for(unit.kind.as_str()).into_iter().filter(|p| available.contains(p)).collect();
         if let Some(p) = front
             && let Some(pos) = order.iter().position(|x| *x == p)
         {
@@ -1905,7 +1963,8 @@ Resultado da ferramenta:
                 available.join(", ")
             ));
         }
-        let mut use_cli = (unit.kind == UnitKind::Code && !cli.is_empty()) || api.is_empty();
+        let wants_cli = route.prefer_cli.unwrap_or(unit.kind == UnitKind::Code);
+        let mut use_cli = (wants_cli && !cli.is_empty()) || api.is_empty();
         if flip && (if use_cli { !api.is_empty() } else { !cli.is_empty() }) {
             use_cli = !use_cli;
         }
@@ -1974,13 +2033,21 @@ Resultado da ferramenta:
     async fn check_gate(&self, ctx: &RunCtx, unit: &UnitSpec, criterion: &str, run: &WorkerRun) -> (GateReply, String) {
         let available = self.inner.hub.available();
         let worker_provider = run.model.provider.as_str();
-        let mut chain: Vec<ModelRef> = ctx
-            .pb
-            .provider_order()
-            .iter()
-            .filter(|p| !is_cli_provider(p) && p.as_str() != worker_provider && available.contains(p))
-            .filter_map(|p| ctx.pb.resolve(Tier::Standard, p, &ctx.profile))
-            .collect();
+        let mut chain: Vec<ModelRef> = if ctx.pb.review.is_empty() {
+            ctx.pb
+                .provider_order()
+                .iter()
+                .filter(|p| !is_cli_provider(p) && p.as_str() != worker_provider && available.contains(p))
+                .filter_map(|p| ctx.pb.resolve(Tier::Standard, p, &ctx.profile))
+                .collect()
+        } else {
+            // Ranking da página "IAs": outro provedor primeiro (uma segunda opinião de
+            // outra família de modelo), o mesmo provedor do worker por último.
+            let usable = |m: &&ModelRef| available.contains(&m.provider);
+            let (other, same): (Vec<&ModelRef>, Vec<&ModelRef>) =
+                ctx.pb.review.iter().filter(usable).partition(|m| m.provider != worker_provider);
+            other.into_iter().chain(same).cloned().collect()
+        };
         chain.extend(ctx.lead_chain.iter().cloned());
         let chain = dedup(chain);
         let req = ChatRequest {

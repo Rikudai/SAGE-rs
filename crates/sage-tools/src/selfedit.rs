@@ -186,7 +186,7 @@ impl SelfEdit {
     }
 
     fn stream(&self, step: &str, text: &str) {
-        self.bus.emit(SageEvent::Stream { source: step.into(), text: text.into(), thought: false });
+        self.bus.emit(SageEvent::Stream { source: step.into(), text: text.into(), thought: false, run_id: String::new() });
     }
 
     /// Roda o agente de código na cópia; tenta o próximo agente quando um bate no limite.
@@ -416,6 +416,7 @@ impl SelfEdit {
             summary: short(message, 160),
             usage,
             path: dir.join("report.md").display().to_string(),
+            status: if ok { "completed" } else { "partial" }.to_string(),
         });
         message.to_string()
     }

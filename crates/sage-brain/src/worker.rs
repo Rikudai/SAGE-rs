@@ -52,13 +52,14 @@ const INVALID_STEP_NUDGE: &str =
 const NO_ACTION_NUDGE: &str =
     "Nenhuma ferramenta foi pedida. Chame uma ferramenta em action ou finalize com status \"done\".";
 
-/// Live tokens to `SageEvent::Stream` under `source`.
-pub fn stream_sink(bus: &EventBus, source: &str) -> DeltaSink {
+/// Live tokens to `SageEvent::Stream` under `source`, tagged with the run they belong to.
+pub fn stream_sink(bus: &EventBus, run_id: &str, source: &str) -> DeltaSink {
     let bus = bus.clone();
     let source = source.to_string();
+    let run_id = run_id.to_string();
     Arc::new(move |text: &str, thought: bool| {
         if !text.is_empty() {
-            bus.emit(SageEvent::Stream { source: source.clone(), text: text.to_string(), thought });
+            bus.emit(SageEvent::Stream { source: source.clone(), text: text.to_string(), thought, run_id: run_id.clone() });
         }
     })
 }
@@ -377,7 +378,7 @@ pub async fn run_api_worker(env: &WorkerEnv, job: ApiJob) -> WorkerRun {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(env.max_secs.max(1));
     let specs = allowed_specs(env.tools.specs(), job.read_only);
-    let sink = stream_sink(&env.bus, &job.worker_id);
+    let sink = stream_sink(&env.bus, &env.run_id, &job.worker_id);
     let mut messages = vec![Message::user(job.brief.clone())];
     let mut usage = Usage::default();
     let mut idx = 0usize;
@@ -518,7 +519,7 @@ pub async fn run_api_worker(env: &WorkerEnv, job: ApiJob) -> WorkerRun {
                 let args = clip(&step.params.to_string(), 300);
                 let result = run_tool(env, &specs, &name, step.params, job.read_only).await;
                 tool_calls += 1;
-                env.bus.emit(SageEvent::WorkerTool { worker: job.worker_id.clone(), tool: name.clone(), args, ok: result.ok });
+                env.bus.emit(SageEvent::WorkerTool { worker: job.worker_id.clone(), tool: name.clone(), args, ok: result.ok, run_id: env.run_id.clone() });
                 // keep only the newest screenshot in the conversation
                 for m in &mut messages {
                     m.images.clear();
@@ -546,7 +547,7 @@ pub async fn run_api_worker(env: &WorkerEnv, job: ApiJob) -> WorkerRun {
 /// One CLI agent run; on a usage limit, the same brief goes to the next agent.
 pub async fn run_cli_worker(env: &WorkerEnv, job: CliJob) -> WorkerRun {
     let started = Instant::now();
-    let sink = stream_sink(&env.bus, &job.worker_id);
+    let sink = stream_sink(&env.bus, &env.run_id, &job.worker_id);
     let mut last: Option<WorkerRun> = None;
     for (i, (mref, agent)) in job.agents.iter().enumerate() {
         if env.cancel.is_cancelled() {

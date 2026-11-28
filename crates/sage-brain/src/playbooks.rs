@@ -10,6 +10,9 @@ use serde_json::Value;
 
 use sage_core::llm::{ModelRef, Tier};
 
+use crate::routing::AiRouting;
+pub use crate::routing::KindRoute;
+
 /// Providers that are coding agent CLIs; every other provider is an HTTP chat model.
 pub const CLI_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
 
@@ -369,6 +372,15 @@ pub struct Playbooks {
     /// Workers running at the same time in one wave (default 4).
     #[serde(default)]
     pub max_concurrent: Option<usize>,
+    /// Review/gate models tried in order; empty uses the standard tier of another provider.
+    #[serde(default)]
+    pub review: Vec<ModelRef>,
+    /// Route of each unit kind ("code", "pc", "read", "write-text").
+    #[serde(default)]
+    pub kinds: BTreeMap<String, KindRoute>,
+    /// Providers the brain never uses.
+    #[serde(default)]
+    pub disabled: Vec<String>,
 }
 
 impl Playbooks {
@@ -378,9 +390,44 @@ impl Playbooks {
         Ok(pb)
     }
 
+    /// `playbooks.yaml` with `ai_routing.yaml` (the "IAs" page) applied on top. A broken
+    /// routing file is logged and ignored, so a bad edit never stops the brain.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let mut pb = Self::load_base(path)?;
+        match AiRouting::load(&AiRouting::path_for(path)) {
+            Ok(Some(r)) => r.apply(&mut pb),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("ignorando o roteamento de IAs: {e:#}"),
+        }
+        Ok(pb)
+    }
+
+    /// Only `playbooks.yaml`, without the routing file.
+    pub fn load_base(path: &Path) -> anyhow::Result<Self> {
         let raw = std::fs::read_to_string(path).with_context(|| format!("lendo {}", path.display()))?;
         Self::parse(raw.trim_start_matches('\u{feff}'))
+    }
+
+    pub fn is_disabled(&self, provider: &str) -> bool {
+        self.disabled.iter().any(|p| p == provider)
+    }
+
+    /// Route of a unit kind, when the routing file set one.
+    pub fn kind_route(&self, kind: &str) -> Option<&KindRoute> {
+        self.kinds.get(kind)
+    }
+
+    /// Provider order for a unit kind: its route first, then the rest of the global order.
+    pub fn provider_order_for(&self, kind: &str) -> Vec<String> {
+        let global = self.provider_order();
+        let Some(r) = self.kind_route(kind).filter(|r| !r.providers.is_empty()) else { return global };
+        let mut out: Vec<String> = r.providers.iter().filter(|p| !self.is_disabled(p)).cloned().collect();
+        for p in global {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
     }
 
     fn check(&self) -> anyhow::Result<()> {
@@ -451,7 +498,7 @@ impl Playbooks {
     pub fn provider_order(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for p in self.providers.iter().chain(self.passive.prefer.iter()) {
-            if !out.contains(p) {
+            if !out.contains(p) && !self.is_disabled(p) {
                 out.push(p.clone());
             }
         }

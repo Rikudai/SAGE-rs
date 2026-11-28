@@ -27,17 +27,24 @@ pub enum SageEvent {
     /// Final answer of a turn. `spoken` is short, `full` goes to the chat.
     Reply { spoken: String, full: String, emotion: Option<String> },
     /// Live tokens of the lead or a worker (`source` = "lead" or worker id).
-    Stream { source: String, text: String, thought: bool },
+    /// `run_id` is empty outside an orchestrated run (chat, self-edit, module builder).
+    Stream { source: String, text: String, thought: bool, #[serde(default)] run_id: String },
     /// The lead picked a playbook and wrote a plan.
     PlanReady { run_id: String, #[serde(default)] title: String, playbook: String, why: String, units: Vec<String> },
     WorkerStart { run_id: String, worker: String, role: String, model: String, tier: Tier, brief: String },
-    WorkerTool { worker: String, tool: String, args: String, ok: bool },
+    WorkerTool { worker: String, tool: String, args: String, ok: bool, #[serde(default)] run_id: String },
     WorkerEnd { run_id: String, worker: String, status: WorkerStatus, summary: String, usage: Usage },
     /// A gate or review verdict on a unit.
     Gate { run_id: String, worker: String, verdict: String, note: String },
     /// Provider moved because of quota/limits (the user is told in one line).
     ProviderSwitch { from: String, to: String, reason: String },
-    RunReport { run_id: String, summary: String, usage: Usage, path: String },
+    /// `status`: "completed", "partial", "stopped" or "failed".
+    RunReport { run_id: String, summary: String, usage: Usage, path: String, #[serde(default)] status: String },
+    /// A task was accepted and is waiting for a free slot (background tasks); `PlanReady`
+    /// with the same `run_id` follows once it starts.
+    TaskQueued { run_id: String, title: String, request: String },
+    /// The task got one of the background slots and started (scope, plan, workers).
+    TaskStarted { run_id: String },
     Emotion { name: String },
     Form { name: String },
     Pointer { x: i32, y: i32, label: String },
@@ -59,6 +66,8 @@ pub enum Command {
     },
     Confirm { id: String, yes: bool },
     StopRun,
+    /// Cancels one orchestrated task (the `run_id` of its `TaskQueued`/`PlanReady`).
+    CancelRun { run_id: String },
     ReloadConfig,
 }
 

@@ -14,6 +14,7 @@ pub mod playbooks;
 pub mod prompts;
 pub mod quota;
 pub mod report;
+pub mod routing;
 pub mod templates;
 pub mod worker;
 
@@ -22,6 +23,7 @@ pub use playbooks::Playbooks;
 pub use prompts::{CorePrompts, Prompts};
 pub use quota::{QuotaLedger, SharedQuota};
 pub use report::RunReport;
+pub use routing::AiRouting;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

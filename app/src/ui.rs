@@ -8,7 +8,7 @@ use crate::tray::{Tray, TrayAction};
 use egui::{Align, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Stroke};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use sage_core::events::{AppStatus, Command};
-use sage_core::{Config, SageEvent, WorkerStatus};
+use sage_core::{Config, SageEvent};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
@@ -18,8 +18,16 @@ enum Page {
     Chat,
     Modules,
     Runs,
+    Ai,
     Usage,
     Settings,
+}
+
+/// Abas da página Tarefas.
+#[derive(PartialEq, Clone, Copy)]
+enum RunsTab {
+    Session,
+    History,
 }
 
 struct ChatLine {
@@ -28,36 +36,6 @@ struct ChatLine {
     when: String,
     images: Vec<egui::TextureHandle>,
     reply_preview: Option<String>,
-}
-
-/// Uma tarefa orquestrada no painel lateral (acordeão com os workers dentro).
-struct TaskCard {
-    run_id: String,
-    title: String,
-    playbook: String,
-    why: String,
-    when: String,
-    started: std::time::Instant,
-    workers: BTreeMap<String, WorkerCard>,
-    /// Raciocínio ao vivo do lead nesta tarefa.
-    live: String,
-    /// Resumo final e custo quando o relatório sai.
-    done: Option<(String, Option<f64>, u64)>,
-    elapsed: Option<u64>,
-}
-
-#[derive(Default)]
-struct WorkerCard {
-    role: String,
-    model: String,
-    brief: String,
-    status: Option<WorkerStatus>,
-    summary: String,
-    tokens: u64,
-    cost: Option<f64>,
-    tools: Vec<(bool, String)>,
-    gate: Option<(String, String)>,
-    live: String,
 }
 
 pub struct SageApp {
@@ -70,9 +48,10 @@ pub struct SageApp {
     md: CommonMarkCache,
     status: (AppStatus, String),
     live: BTreeMap<String, String>,
-    tasks: Vec<TaskCard>,
+    board: crate::tasks::TaskBoard,
+    runs_tab: RunsTab,
+    ai_page: crate::ai_page::AiPage,
     last_request: String,
-    egui_ctx: egui::Context,
     /// Avisos flutuantes (somem sozinhos depois de alguns segundos ou com um clique).
     notices: Vec<(String, std::time::Instant)>,
     /// Imagens coladas (Ctrl+V) esperando o envio: caminho do PNG e miniatura.
@@ -149,9 +128,10 @@ impl SageApp {
             md: CommonMarkCache::default(),
             status: (AppStatus::Idle, String::new()),
             live: BTreeMap::new(),
-            tasks: Vec::new(),
+            board: crate::tasks::TaskBoard::default(),
+            runs_tab: RunsTab::Session,
+            ai_page: crate::ai_page::AiPage::default(),
             last_request: String::new(),
-            egui_ctx: cc.egui_ctx.clone(),
             notices: vec![],
             attachments: vec![],
             health_written: false,
@@ -175,10 +155,6 @@ impl SageApp {
             app.rt.voice.speak(&greeting);
         }
         app
-    }
-
-    fn task_mut(&mut self, run_id: &str) -> Option<&mut TaskCard> {
-        self.tasks.iter_mut().rev().find(|t| t.run_id == run_id)
     }
 
     fn push(&mut self, from_user: bool, text: String) {
@@ -207,79 +183,28 @@ impl SageApp {
                     self.live.remove("lead");
                     self.live.remove("chat");
                 }
-                SageEvent::Stream { source, text, .. } => {
-                    let running = self.tasks.iter_mut().rev().find(|t| t.done.is_none());
-                    let buf = match running {
-                        Some(t) if source == "lead" => &mut t.live,
-                        Some(t) if t.workers.contains_key(&source) => {
-                            &mut t.workers.get_mut(&source).expect("worker").live
+                SageEvent::Stream { ref source, ref text, .. } => {
+                    if !self.board.apply(&ev) {
+                        let buf = self.live.entry(source.clone()).or_default();
+                        buf.push_str(text);
+                        if buf.len() > 6000 {
+                            let cut = buf.len() - 6000;
+                            let cut = (cut..buf.len()).find(|i| buf.is_char_boundary(*i)).unwrap_or(0);
+                            buf.drain(..cut);
                         }
-                        _ => self.live.entry(source).or_default(),
-                    };
-                    buf.push_str(&text);
-                    if buf.len() > 6000 {
-                        let cut = buf.len() - 6000;
-                        let cut = (cut..buf.len()).find(|i| buf.is_char_boundary(*i)).unwrap_or(0);
-                        buf.drain(..cut);
                     }
                 }
-                SageEvent::PlanReady { run_id, title, playbook, why, .. } => {
-                    let pending_live = self.live.remove("lead").unwrap_or_default();
-                    self.live.clear();
-                    if let Some(t) = self.tasks.iter_mut().find(|t| t.run_id == run_id) {
-                        t.playbook = playbook;
-                        t.why = why;
-                    } else {
-                        // Só a tarefa nova fica aberta.
-                        for t in &self.tasks {
-                            let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(&self.egui_ctx, task_id(&t.run_id), false);
-                            st.set_open(false);
-                            st.store(&self.egui_ctx);
-                        }
-                        self.tasks.push(TaskCard {
-                            run_id,
-                            title: if title.trim().is_empty() { task_title(&self.last_request) } else { title },
-                            playbook,
-                            why,
-                            when: chrono::Local::now().format("%H:%M").to_string(),
-                            started: std::time::Instant::now(),
-                            workers: BTreeMap::new(),
-                            live: pending_live,
-                            done: None,
-                            elapsed: None,
-                        });
-                    }
+                SageEvent::TaskQueued { .. } | SageEvent::TaskStarted { .. } | SageEvent::PlanReady { .. } => {
+                    self.board.apply(&ev);
+                    self.live.remove("lead");
                     self.show_brain = true;
                 }
-                SageEvent::WorkerStart { run_id, worker, role, model, brief, .. } => {
-                    if let Some(t) = self.task_mut(&run_id) {
-                        t.workers.insert(worker, WorkerCard { role, model, brief, ..Default::default() });
-                    }
-                }
-                SageEvent::WorkerTool { worker, tool, ok, .. } => {
-                    if let Some(w) = self.tasks.iter_mut().rev().find_map(|t| t.workers.get_mut(&worker)) {
-                        w.tools.push((ok, tool));
-                    }
-                }
-                SageEvent::WorkerEnd { run_id, worker, status, summary, usage, .. } => {
-                    if let Some(w) = self.task_mut(&run_id).and_then(|t| t.workers.get_mut(&worker)) {
-                        w.status = Some(status);
-                        w.summary = summary;
-                        w.tokens = usage.total();
-                        w.cost = usage.cost_usd;
-                    }
-                }
-                SageEvent::Gate { run_id, worker, verdict, note } => {
-                    if let Some(w) = self.task_mut(&run_id).and_then(|t| t.workers.get_mut(&worker)) {
-                        w.gate = Some((verdict, note));
-                    }
-                }
-                SageEvent::RunReport { run_id, summary, usage, .. } => {
+                SageEvent::RunReport { .. } => {
+                    self.board.apply(&ev);
                     self.runs = load_runs();
-                    if let Some(t) = self.task_mut(&run_id) {
-                        t.elapsed = Some(t.started.elapsed().as_secs());
-                        t.done = Some((summary, usage.cost_usd, usage.total()));
-                    }
+                }
+                SageEvent::WorkerStart { .. } | SageEvent::WorkerTool { .. } | SageEvent::WorkerEnd { .. } | SageEvent::Gate { .. } => {
+                    self.board.apply(&ev);
                 }
                 SageEvent::ProviderSwitch { from, to, reason } => {
                     self.notices.push((format!("Trocando {from} por {to}: {reason}"), std::time::Instant::now()));
@@ -521,7 +446,8 @@ impl SageApp {
                         &[
                             (Page::Chat, "Conversa"),
                             (Page::Modules, "Módulos"),
-                            (Page::Runs, "Execuções"),
+                            (Page::Runs, "Tarefas"),
+                            (Page::Ai, "IAs"),
                             (Page::Usage, "Uso"),
                             (Page::Settings, "Configurações"),
                         ],
@@ -948,6 +874,7 @@ impl SageApp {
                 if matches!(st, AppStatus::Orchestrating | AppStatus::Thinking)
                     && theme::icon_text_button(ui, theme::Kind::Danger, theme::Icon::Stop, "Parar").clicked()
                 {
+                    self.board.mark_cancelling(None);
                     self.rt.send(Command::StopRun);
                 }
                 ui.label(RichText::new("Enter envia · Shift+Enter quebra a linha").size(12.0).color(p.subtle));
@@ -956,50 +883,30 @@ impl SageApp {
     }
 
     fn brain_panel(&mut self, ui: &mut egui::Ui) {
-        let p = theme::palette(ui);
-        ui.horizontal(|ui| {
-            ui.label(theme::bold("Tarefas").size(13.0).color(p.muted));
-            if !self.tasks.is_empty() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let running = self.tasks.iter().filter(|t| t.done.is_none()).count();
-                    let txt = if running > 0 { format!("{running} em andamento") } else { format!("{}", self.tasks.len()) };
-                    ui.label(RichText::new(txt).size(11.5).color(p.subtle));
-                });
+        let confirm = self.confirm.as_ref().map(|(_, q)| q.clone());
+        let chat_live = self.live.get("chat").or_else(|| self.live.get("lead")).cloned();
+        let actions = self.board.side_panel(ui, confirm.as_deref(), chat_live.as_deref());
+        self.task_actions(actions);
+    }
+
+    /// Executa o que o painel de tarefas pediu.
+    fn task_actions(&mut self, actions: Vec<crate::tasks::TaskAction>) {
+        use crate::tasks::TaskAction;
+        for a in actions {
+            match a {
+                TaskAction::Cancel(run_id) => self.rt.send(Command::CancelRun { run_id }),
+                TaskAction::CancelAll => self.rt.send(Command::StopRun),
+                TaskAction::Retry(text) => {
+                    self.push(true, text.clone());
+                    self.rt.send(Command::Ask { text, from_voice: false, images: Vec::new() });
+                }
+                TaskAction::Confirm(yes) => {
+                    if let Some((id, _)) = self.confirm.take() {
+                        self.rt.send(Command::Confirm { id, yes });
+                    }
+                }
             }
-        });
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical().id_salt("brain-scroll").auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            if self.tasks.is_empty() {
-                ui.add_space(18.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Nenhuma tarefa ainda").size(13.5).color(p.muted));
-                    ui.label(RichText::new("Pedidos grandes aparecem aqui, divididos entre workers.").size(12.0).color(p.subtle));
-                });
-            }
-            let newest = self.tasks.len().saturating_sub(1);
-            for (i, t) in self.tasks.iter().enumerate().rev() {
-                let failed = t.workers.values().any(|w| w.status == Some(WorkerStatus::Failed));
-                let status = match (&t.done, failed) {
-                    (None, _) => theme::RowStatus::Busy,
-                    (Some(_), true) => theme::RowStatus::Warn,
-                    (Some(_), false) => theme::RowStatus::Ok,
-                };
-                let meta = match t.elapsed {
-                    Some(s) => fmt_secs(s),
-                    None => t.when.clone(),
-                };
-                theme::disclosure(ui, task_id(&t.run_id), i == newest, status, &t.title, &meta, true, |ui| {
-                    task_body(ui, &p, t);
-                });
-            }
-            if let Some(text) = self.live.get("chat").or_else(|| self.live.get("lead")).filter(|t| !t.trim().is_empty()) {
-                ui.add_space(4.0);
-                theme::disclosure(ui, egui::Id::unique("live-lead"), false, theme::RowStatus::Busy, "Pensando…", "lead", false, |ui| {
-                    live_box(ui, &p, text);
-                });
-            }
-        });
+        }
     }
 
     // ------------------------------------------------------------------ runs
@@ -1009,17 +916,33 @@ impl SageApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(theme::bold("Execuções do cérebro").size(theme::size::HEADING).color(p.text));
-                ui.label(theme::muted(ui, "Cada orquestração gera um relatório com o playbook, os workers, o tempo, os tokens e o custo."));
+                ui.label(theme::bold("Tarefas").size(theme::size::HEADING).color(p.text));
+                ui.label(theme::muted(ui, "O que o cérebro está fazendo agora, com controle por tarefa, e o relatório de cada execução."));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::icon_text_button(ui, theme::Kind::Secondary, theme::Icon::Refresh, "Atualizar lista").clicked() {
+                if self.runs_tab == RunsTab::History
+                    && theme::icon_text_button(ui, theme::Kind::Secondary, theme::Icon::Refresh, "Atualizar lista").clicked()
+                {
                     self.runs = load_runs();
                 }
             });
         });
-        ui.add_space(14.0);
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ui.add_space(12.0);
+        let session = format!("Desta sessão ({})", self.board.tasks.len());
+        let history = format!("Histórico ({})", self.runs.len());
+        theme::segmented(ui, "runs-tab", &mut self.runs_tab, &[(RunsTab::Session, &session), (RunsTab::History, &history)]);
+        ui.add_space(12.0);
+        if self.runs_tab == RunsTab::Session {
+            let confirm = self.confirm.as_ref().map(|(_, q)| q.clone());
+            let mut actions = Vec::new();
+            egui::ScrollArea::vertical().id_salt("runs-session").auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                actions = self.board.page(ui, confirm.as_deref());
+            });
+            self.task_actions(actions);
+            return;
+        }
+        egui::ScrollArea::vertical().id_salt("runs-history").auto_shrink(false).show(ui, |ui| {
             if self.runs.is_empty() {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| {
@@ -1064,125 +987,6 @@ impl SageApp {
 fn run_when(id: &str) -> String {
     let d: String = id.chars().filter(|c| c.is_ascii_digit()).take(12).collect();
     if d.len() >= 12 { format!("{}/{} {}:{}", &d[6..8], &d[4..6], &d[8..10], &d[10..12]) } else { String::new() }
-}
-
-fn task_id(run_id: &str) -> egui::Id {
-    egui::Id::unique(("task", run_id))
-}
-
-/// Título curto da tarefa a partir do pedido do usuário.
-fn task_title(request: &str) -> String {
-    let one = request.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut t = truncate(&one, 64);
-    if let Some(c) = t.chars().next() {
-        t = c.to_uppercase().collect::<String>() + &t[c.len_utf8()..];
-    }
-    if t.is_empty() { "Tarefa".into() } else { t }
-}
-
-fn fmt_secs(s: u64) -> String {
-    if s >= 60 { format!("{}min {:02}s", s / 60, s % 60) } else { format!("{s}s") }
-}
-
-fn live_box(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    egui::Frame::new()
-        .fill(p.bg)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(truncate_tail(text, 1200)).size(11.5).monospace().color(p.muted));
-        });
-}
-
-/// Corpo aberto de uma tarefa: plano, linha dos workers (estilo subagentes) e resumo.
-fn task_body(ui: &mut egui::Ui, p: &Palette, t: &TaskCard) {
-    ui.indent(("task-body", &t.run_id), |ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        if !t.playbook.is_empty() || !t.why.is_empty() {
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if !t.playbook.is_empty() {
-                    theme::badge(ui, p.accent, &t.playbook);
-                }
-                if !t.why.is_empty() {
-                    ui.label(RichText::new(truncate(&t.why, 160)).size(12.0).color(p.muted));
-                }
-            });
-            ui.add_space(4.0);
-        }
-        let top = ui.cursor().top();
-        for (id, w) in &t.workers {
-            let status = match w.status {
-                None => theme::RowStatus::Busy,
-                Some(WorkerStatus::Done) => theme::RowStatus::Ok,
-                Some(WorkerStatus::DoneWithConcerns) => theme::RowStatus::Warn,
-                Some(_) => theme::RowStatus::Err,
-            };
-            let model = w.model.rsplit(':').next().unwrap_or(&w.model).split('@').next().unwrap_or("");
-            let title = if w.role.is_empty() { id.clone() } else { format!("{id} · {}", w.role) };
-            theme::disclosure(ui, egui::Id::unique(("worker", &t.run_id, id)), false, status, &title, model, false, |ui| {
-                worker_body(ui, p, w);
-            });
-        }
-        if t.workers.is_empty() && t.done.is_none() {
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                ui.label(RichText::new("Montando o plano…").size(12.0).color(p.muted));
-            });
-        }
-        // Fio vertical ligando os workers à tarefa (como subagentes numa barra lateral).
-        let bottom = ui.cursor().top() - 4.0;
-        if bottom > top + 8.0 {
-            let x = ui.min_rect().left() - 6.0;
-            ui.painter().line_segment([egui::pos2(x, top + 4.0), egui::pos2(x, bottom)], Stroke::new(1.0, p.border_strong));
-        }
-        if !t.live.trim().is_empty() {
-            theme::disclosure(ui, egui::Id::unique(("task-live", &t.run_id)), false, theme::RowStatus::None, "Raciocínio do lead", "", false, |ui| {
-                live_box(ui, p, &t.live);
-            });
-        }
-        if let Some((summary, cost, tokens)) = &t.done {
-            ui.add_space(4.0);
-            let cost = cost.map(|c| format!(" · US$ {c:.2}")).unwrap_or_default();
-            ui.label(RichText::new(format!("Concluída · {} tokens{cost}", fmt_int(*tokens))).size(11.5).color(p.subtle));
-            if !summary.trim().is_empty() {
-                ui.label(RichText::new(truncate(summary, 280)).size(12.5).color(p.muted));
-            }
-        }
-        ui.add_space(6.0);
-    });
-}
-
-fn worker_body(ui: &mut egui::Ui, p: &Palette, w: &WorkerCard) {
-    ui.indent("worker-body", |ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        ui.label(RichText::new(&w.model).size(11.5).monospace().color(p.subtle));
-        if w.status.is_some() {
-            let cost = w.cost.map(|c| format!(" · US$ {c:.4}")).unwrap_or_default();
-            ui.label(RichText::new(format!("{} tokens{cost}", fmt_int(w.tokens))).size(11.5).color(p.subtle));
-            if !w.summary.is_empty() {
-                ui.label(RichText::new(&w.summary).size(12.5).color(p.text));
-            }
-        } else {
-            ui.label(RichText::new(truncate(&w.brief, 220)).size(12.5).color(p.muted));
-        }
-        if let Some((verdict, note)) = &w.gate {
-            ui.label(RichText::new(format!("Gate: {verdict} {}", truncate(note, 140))).size(11.5).color(p.muted));
-        }
-        for (ok, t) in w.tools.iter().rev().take(4) {
-            let c = if *ok { p.ok } else { p.err };
-            let mark = if *ok { "✔" } else { "✖" };
-            ui.label(RichText::new(format!("{mark} {t}")).size(11.5).monospace().color(c));
-        }
-        if w.status.is_none() && !w.live.trim().is_empty() {
-            live_box(ui, p, &w.live);
-        }
-        ui.add_space(4.0);
-    });
 }
 
 /// Cartão clicável de sugestão (estado vazio da conversa).
@@ -1260,6 +1064,17 @@ impl eframe::App for SageApp {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 28, right: 28, top: 22, bottom: 16 }))
                     .show(ui, |ui| self.runs_page(ui));
+            }
+            Page::Ai => {
+                let cfg = self.cfg.read().map(|c| c.clone()).unwrap_or_default();
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 28, right: 28, top: 22, bottom: 16 }))
+                    .show(ui, |ui| {
+                        if self.ai_page.ui(ui, &cfg) {
+                            self.rt.send(Command::ReloadConfig);
+                            self.notices.push(("Roteamento de IAs salvo e aplicado no cérebro.".into(), std::time::Instant::now()));
+                        }
+                    });
             }
             Page::Usage => {
                 let cfg = self.cfg.read().map(|c| c.clone()).unwrap_or_default();
@@ -1357,43 +1172,8 @@ fn status_color(p: &Palette, s: AppStatus) -> Color32 {
     }
 }
 
-fn worker_label(s: WorkerStatus) -> &'static str {
-    match s {
-        WorkerStatus::Done => "Concluído",
-        WorkerStatus::DoneWithConcerns => "Concluído com ressalvas",
-        WorkerStatus::Blocked => "Bloqueado",
-        WorkerStatus::NeedsContext => "Precisa de contexto",
-        WorkerStatus::Failed => "Falhou",
-    }
-}
-
-fn worker_color(p: &Palette, s: WorkerStatus) -> Color32 {
-    match s {
-        WorkerStatus::Done => p.ok,
-        WorkerStatus::DoneWithConcerns | WorkerStatus::NeedsContext => p.warn,
-        WorkerStatus::Blocked | WorkerStatus::Failed => p.err,
-    }
-}
-
-fn fmt_int(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push('.');
-        }
-        out.push(c);
-    }
-    out
-}
-
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
-}
-
-fn truncate_tail(s: &str, n: usize) -> String {
-    let c = s.chars().count();
-    if c <= n { s.to_string() } else { s.chars().skip(c - n).collect() }
 }
 
 fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
@@ -1427,7 +1207,7 @@ fn load_runs() -> Vec<(String, String, String)> {
 mod tests {
     #[test]
     fn formats_thousands() {
-        assert_eq!(super::fmt_int(1234567), "1.234.567");
-        assert_eq!(super::fmt_int(12), "12");
+        assert_eq!(crate::tasks::fmt_int(1234567), "1.234.567");
+        assert_eq!(crate::tasks::fmt_int(12), "12");
     }
 }

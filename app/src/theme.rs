@@ -392,6 +392,30 @@ pub fn pill(ui: &mut egui::Ui, kind: Kind, text: &str) -> egui::Response {
     button_sized(ui, kind, text, None, CornerRadius::same(255))
 }
 
+/// Botão compacto (26 px) para ações dentro de cartões e listas densas.
+pub fn chip_button(ui: &mut egui::Ui, kind: Kind, text: &str) -> egui::Response {
+    let p = palette(ui);
+    let enabled = ui.is_enabled();
+    let c = kind_colors(&p, kind);
+    let bold = matches!(kind, Kind::Primary | Kind::Danger);
+    let font = FontId::new(12.5, if bold { bold_family() } else { FontFamily::Proportional });
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, c.fg);
+    let size = egui::vec2(galley.size().x + 22.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::NotAllowed });
+    if ui.is_rect_visible(rect) {
+        let t = tactile(ui, &resp, enabled);
+        let radius = CornerRadius::same(7);
+        paint_surface(ui, &p, &c, &t, radius, enabled);
+        focus_ring(ui, &resp, t.rect, radius);
+        let fg = mix(c.fg, c.fg_hover, t.hover);
+        let text_color = if enabled { fg } else { mix(fg, p.bg, 0.5) };
+        ui.painter().galley_with_override_text_color(t.rect.center() - galley.size() / 2.0, galley, text_color);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
+    resp
+}
+
 pub fn button_sized(ui: &mut egui::Ui, kind: Kind, text: &str, min: Option<Vec2>, radius: CornerRadius) -> egui::Response {
     let p = palette(ui);
     let enabled = ui.is_enabled();

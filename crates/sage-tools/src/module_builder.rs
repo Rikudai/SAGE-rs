@@ -127,6 +127,7 @@ impl ModuleBuilder {
                     source: sw.clone(),
                     text: delta.to_string(),
                     thought,
+                    run_id: String::new(),
                 });
             });
 

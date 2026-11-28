@@ -78,6 +78,16 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// Stable key used in events: "completed", "partial", "stopped", "failed".
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Partial => "partial",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Completed => "concluída",
